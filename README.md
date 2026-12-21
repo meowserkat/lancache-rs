@@ -1,44 +1,107 @@
 # lancache-rs
 
-A LAN party download cache for Steam, Epic, Battle.net and Windows Update,
-written in Rust. It runs as a single program on **Ubuntu Linux** and **Windows**.
+A LAN party download cache for **Steam, Epic, Battle.net and Windows Update**, written in Rust.
+One program, runs on **Ubuntu Linux** and **Windows**.
 
-The first PC to download a game pulls it from the internet; every PC after that
-gets it from the cache at LAN speed.
+The first PC to download a game pulls it from the internet. Every PC after that gets it from
+the cache at LAN speed.
 
-It is inspired by [lancache](https://lancache.net/) ([lancachenet](https://github.com/lancachenet)),
-which builds the same idea from nginx, shell scripts and Docker containers on Linux.
-lancache-rs puts the pieces into one binary that also runs on Windows.
+It is inspired by [lancache](https://lancache.net/) ([lancachenet on GitHub](https://github.com/lancachenet)),
+which builds the same idea from nginx, shell scripts and Docker on Linux. lancache-rs puts
+the pieces into one binary that also runs on Windows, with no Docker needed.
 
 ## How it works
 
-1. **DNS.** Point your LAN's DHCP DNS at the cache box. lancache-rs answers the
-   download hostnames of supported services with its own IP address (using the
-   community [cache-domains](https://github.com/uklans/cache-domains) lists) and
-   forwards every other lookup to your normal DNS.
-2. **Caching HTTP proxy.** Game launchers fetch content over plain HTTP from those
-   hostnames. lancache-rs serves it from disk when it has it, or fetches it from the
-   real CDN, stores it in chunks, and serves it.
-3. **HTTPS pass-through.** HTTPS traffic to those hostnames is passed through
-   untouched, since it can't be cached.
+| Part | Port | What it does |
+|---|---|---|
+| DNS server | 53 | Answers the download hostnames of supported services with the cache's IP, using the community [cache-domains](https://github.com/uklans/cache-domains) lists. Forwards everything else to your normal DNS (`upstream_dns`). |
+| Caching proxy | 80 | Launchers download over plain HTTP. Each file is stored on disk in 1 MiB slices; slices already stored are served from disk, missing ones are fetched once from the real CDN, even when many PCs ask at the same time. |
+| HTTPS pass-through | 443 | HTTPS can't be cached, so connections to cached hostnames are passed to the real server unchanged (logins, manifests). |
+| Stats page | 8081 (localhost) | JSON with bytes served from cache vs internet per service, hit ratio and cache size. |
+
+Services covered are whatever cache-domains lists (27 services at the time of writing),
+including `steam`, `epicgames`, `blizzard`, `windowsupdates`, `riot`, `origin`/EA, `uplay`,
+`xboxlive` and `wsus`. You can limit them with `enabled_services` / `disabled_services`.
+
+## Quick start
+
+1. Give the cache machine a fixed LAN IP (for example `192.168.1.10`) and a big disk.
+2. Download `lancache` (or `lancache.exe`) from the latest CI run's artifacts, or build it:
+   `cargo build --release`.
+3. Write a config file:
+   ```sh
+   lancache example-config > lancache.toml   # then set cache_ip
+   lancache --config lancache.toml check-config
+   ```
+4. Run it:
+   - **Ubuntu:** `sudo lancache --config lancache.toml run`, or install it as a service (below).
+   - **Windows:** from an Administrator prompt, `lancache.exe --config lancache.toml run`.
+5. Point your LAN at it: set the **DNS server handed out by your router's DHCP** to the cache IP
+   (only the cache IP, no secondary). PCs pick it up when they reconnect or run
+   `ipconfig /renew`.
+
+See [docs/lan-party-checklist.md](docs/lan-party-checklist.md) for the night-of checklist.
+
+## Running as a service
+
+**Ubuntu (systemd):**
+```sh
+sudo install -m 755 target/release/lancache /usr/local/bin/lancache
+sudo mkdir -p /etc/lancache && sudo cp lancache.toml /etc/lancache/lancache.toml
+sudo lancache --config /etc/lancache/lancache.toml service install
+journalctl -u lancache -f
+```
+The unit ([dist/lancache.service](dist/lancache.service)) runs as an unprivileged user with
+only the right to bind ports below 1024, and stores the cache in `/var/cache/lancache`. If
+you use another `cache_dir`, add it with `sudo systemctl edit lancache`
+(`[Service]` `ReadWritePaths=/your/dir`).
+
+**Windows** (Administrator prompt):
+```bat
+mkdir C:\ProgramData\lancache
+copy lancache.toml C:\ProgramData\lancache\lancache.toml
+lancache.exe --config C:\ProgramData\lancache\lancache.toml service install
+```
+This installs an auto-start service, allows it through Windows Firewall and starts it. Logs go
+to `C:\ProgramData\lancache\lancache.log`. Remove it with `lancache.exe service uninstall`.
+
+## Ports already in use?
+
+lancache-rs tells you what is likely holding the port. The usual suspects:
+
+- **Ubuntu, port 53:** `systemd-resolved`. Keep `listen_ip` set to the LAN IP (the default)
+  rather than `0.0.0.0`, or set `DNSStubListener=no` in `/etc/systemd/resolved.conf`.
+- **Windows, port 80:** the HTTP.sys driver (IIS / World Wide Web Publishing, BranchCache and
+  others). Check with `netsh http show servicestate`, then stop the service, for example
+  `net stop W3SVC`.
+- **Windows, port 53:** Internet Connection Sharing or Hyper-V's Default Switch.
+
+## Configuration
+
+`lancache example-config` prints every option with comments. The important ones:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `cache_ip` | (required) | This machine's LAN IP. |
+| `upstream_dns` | `1.1.1.1`, `8.8.8.8` | Real DNS servers. Must not be the cache itself. |
+| `cache_dir` | `/var/cache/lancache` or `C:\ProgramData\lancache\cache` | Where downloads are stored. |
+| `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this. |
+| `cache_domains.enabled_services` | all | Only cache these services. |
+| `stats.listen` | `127.0.0.1:8081` | JSON stats page; `""` turns it off. |
+
+Logging detail can be raised with `LANCACHE_LOG=debug`.
+
+## Development
+
+```sh
+cargo test        # unit and end-to-end tests (fake CDN, fake DNS)
+cargo clippy --all-targets -- -D warnings
+```
+CI builds and tests on Ubuntu and Windows for every push.
 
 ## Status
 
 Pre-release, versioned `0.0.x`. See [CHANGELOG.md](CHANGELOG.md).
-
-| Version | Milestone |
-|---|---|
-| v0.0.1 | Repo, project skeleton, CI on Ubuntu and Windows |
-| v0.0.2 | DNS server with cache-domains support |
-| v0.0.3+ | Caching proxy: Steam first, then Epic, Battle.net, Windows Update |
-| up to v0.0.9 | Config file, systemd and Windows service, stats, LAN party checklist |
-
-## Build
-
-```sh
-cargo build --release
-./target/release/lancache --version
-```
 
 ## License
 

@@ -7,6 +7,7 @@ pub mod domains;
 pub mod net;
 pub mod proxy;
 pub mod server;
+pub mod service;
 pub mod sni;
 pub mod stats;
 pub mod upstream;

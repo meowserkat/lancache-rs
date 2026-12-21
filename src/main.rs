@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lancache_rs::config::{Config, EXAMPLE_CONFIG, default_config_path};
 use lancache_rs::server::App;
+use lancache_rs::service;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -31,11 +32,45 @@ enum Command {
     CheckConfig,
     /// Print an example config file.
     ExampleConfig,
+    /// Install, remove or run the background service (systemd on Linux, a Windows service).
+    #[command(subcommand)]
+    Service(ServiceCommand),
 }
 
-fn init_logging() {
+#[derive(Subcommand, Debug)]
+enum ServiceCommand {
+    /// Install and start the service (needs root / Administrator).
+    Install,
+    /// Stop and remove the service.
+    Uninstall,
+    /// Used by Windows to start the service; not run by hand.
+    Run,
+}
+
+fn init_logging(log_file: Option<PathBuf>) {
+    use std::io::IsTerminal;
     let filter = EnvFilter::try_from_env("LANCACHE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let file = log_file.and_then(|p| {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    });
+    match file {
+        Some(f) => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(f))
+            .init(),
+        None => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(std::io::stdout().is_terminal())
+            .init(),
+    }
 }
 
 async fn shutdown_signal() {
@@ -60,6 +95,9 @@ async fn real_main(cli: Cli) -> Result<()> {
             );
             Ok(())
         }
+        Command::Service(ServiceCommand::Install) => service::install(&path),
+        Command::Service(ServiceCommand::Uninstall) => service::uninstall(),
+        Command::Service(ServiceCommand::Run) => unreachable!("handled in main"),
         Command::Run => {
             let cfg = Config::load(&path)?;
             App::new(cfg).await?.run(shutdown_signal()).await
@@ -69,7 +107,20 @@ async fn real_main(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    init_logging();
+    if matches!(cli.command, Some(Command::Service(ServiceCommand::Run))) {
+        // Windows services have no console: log next to the config file.
+        let path = cli.config.clone().unwrap_or_else(default_config_path);
+        init_logging(Some(path.with_file_name("lancache.log")));
+        return match service::run_as_service(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                tracing::error!("{e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    init_logging(None);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     match rt.block_on(real_main(cli)) {
         Ok(()) => ExitCode::SUCCESS,
