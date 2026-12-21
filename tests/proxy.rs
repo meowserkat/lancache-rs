@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use http::{Request, Response, StatusCode};
+use http::{Request, Response};
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
@@ -134,6 +134,7 @@ async fn start() -> Harness {
         .with_overrides(HashMap::from([
             ("cdn.test".to_string(), lo),
             ("steamcdn.test".to_string(), lo),
+            ("other.test".to_string(), lo),
         ]));
     let stats = Arc::new(Stats::default());
     let cache = Arc::new(Cache::new(&cfg.cache_dir, cfg.slice_size()));
@@ -279,15 +280,18 @@ async fn errors_and_unknown_lengths_pass_through() {
 }
 
 #[tokio::test]
-async fn unknown_hosts_are_refused_but_steam_is_recognized() {
+async fn other_hosts_are_cached_under_their_name_and_steam_by_user_agent() {
     let h = start().await;
+    // Hosts outside cache-domains are still proxied and cached, as lancache does.
     let r = h
         .client
         .get(h.url("other.test", "/range/file"))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), SIZE);
+    assert!(h.stats.snapshot().services.contains_key("other.test"));
 
     // Steam clients are recognized by user agent, whatever host they ask for.
     let r = h
@@ -300,6 +304,36 @@ async fn unknown_hosts_are_refused_but_steam_is_recognized() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.bytes().await.unwrap().len(), SIZE);
     assert!(h.stats.snapshot().services.contains_key("steam"));
+}
+
+#[tokio::test]
+async fn steam_heartbeat_on_any_host() {
+    let h = start().await;
+    // Steam checks http://lancache.steamcontent.com/lancache-heartbeat; it must not go upstream.
+    let r = h
+        .client
+        .get(h.url("cdn.test", "/lancache-heartbeat"))
+        .header("user-agent", "Valve/Steam HTTP Client 1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert!(r.headers().contains_key("x-lancache-processed-by"));
+    assert_eq!(h.cdn.hits("/lancache-heartbeat"), 0);
+}
+
+#[tokio::test]
+async fn loops_are_stopped_and_upstream_requests_are_marked() {
+    let h = start().await;
+    let r = h
+        .client
+        .get(h.url("cdn.test", "/range/file"))
+        .header("x-lancache-processed-by", "lancache-rs/0.0.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 508);
+    assert_eq!(h.cdn.hits("/range/file"), 0);
 }
 
 #[tokio::test]

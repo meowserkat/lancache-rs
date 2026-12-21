@@ -158,33 +158,67 @@ impl DnsServer {
         build_error(pkt, q.as_ref(), RCODE_SERVFAIL)
     }
 
+    /// Ask every upstream server at once and return the first answer.
     async fn forward_udp(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         self.stats.dns_forwarded();
-        for server in &self.upstream {
-            let bind: SocketAddr = if server.is_ipv4() {
-                "0.0.0.0:0".parse().unwrap()
-            } else {
-                "[::]:0".parse().unwrap()
-            };
+        let mut socks = Vec::new();
+        for v6 in [false, true] {
+            let servers: Vec<SocketAddr> = self
+                .upstream
+                .iter()
+                .copied()
+                .filter(|s| s.is_ipv6() == v6)
+                .collect();
+            if servers.is_empty() {
+                continue;
+            }
+            let bind: SocketAddr = if v6 { "[::]:0" } else { "0.0.0.0:0" }.parse().unwrap();
             let Ok(sock) = UdpSocket::bind(bind).await else {
                 continue;
             };
-            if sock.connect(*server).await.is_err() || sock.send(pkt).await.is_err() {
-                continue;
-            }
-            let mut buf = vec![0u8; 4096];
-            loop {
-                match timeout(UPSTREAM_TIMEOUT, sock.recv(&mut buf)).await {
-                    Ok(Ok(n)) if n >= 2 && buf[0..2] == pkt[0..2] => {
-                        return Some(buf[..n].to_vec());
-                    }
-                    Ok(Ok(_)) => continue, // wrong id, keep waiting
-                    _ => break,
+            for server in &servers {
+                if let Err(e) = sock.send_to(pkt, server).await {
+                    debug!(%server, "dns: send to upstream failed: {e}");
                 }
             }
-            debug!(%server, "dns: upstream did not answer over udp");
+            socks.push((sock, servers));
         }
-        None
+        let wait = async {
+            let mut tasks = futures_util::stream::FuturesUnordered::new();
+            for (sock, servers) in &socks {
+                tasks.push(async move {
+                    let mut buf = vec![0u8; 65535];
+                    loop {
+                        match sock.recv_from(&mut buf).await {
+                            Ok((n, from))
+                                if n >= 12 && buf[0..2] == pkt[0..2] && servers.contains(&from) =>
+                            {
+                                return Some(buf[..n].to_vec());
+                            }
+                            Ok(_) => continue, // stray or spoofed packet
+                            // Windows reports ICMP "port unreachable" from one server as an
+                            // error; keep waiting for the others.
+                            Err(_) => continue,
+                        }
+                    }
+                });
+            }
+            use futures_util::StreamExt;
+            while let Some(r) = tasks.next().await {
+                if r.is_some() {
+                    return r;
+                }
+            }
+            None
+        };
+        match timeout(UPSTREAM_TIMEOUT, wait).await {
+            Ok(Some(r)) => Some(r),
+            _ => {
+                let name = parse_query(pkt).map(|q| q.name).unwrap_or_default();
+                warn!(%name, upstream = ?self.upstream, "dns: no answer from upstream DNS");
+                None
+            }
+        }
     }
 
     async fn forward_tcp(&self, pkt: &[u8]) -> Option<Vec<u8>> {
@@ -205,6 +239,8 @@ impl DnsServer {
             }
             debug!(%server, "dns: upstream did not answer over tcp");
         }
+        let name = parse_query(pkt).map(|q| q.name).unwrap_or_default();
+        warn!(%name, upstream = ?self.upstream, "dns: no answer from upstream DNS over tcp");
         None
     }
 

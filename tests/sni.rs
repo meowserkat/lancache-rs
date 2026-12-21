@@ -60,10 +60,20 @@ async fn splices_cached_hosts_and_refuses_others() {
     domains.add_list("epicgames", "download.epicgames.test\n");
     let upstream = Upstream::new(&[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))], vec![])
         .unwrap()
-        .with_overrides(HashMap::from([(
-            "download.epicgames.test".to_string(),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        )]));
+        .with_overrides(HashMap::from([
+            (
+                "download.epicgames.test".to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ),
+            (
+                "ech-public.test".to_string(),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ),
+            (
+                "loop.test".to_string(),
+                IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)),
+            ),
+        ]));
     let stats = Arc::new(Stats::default());
     let proxy = Arc::new(SniProxy {
         domains: Arc::new(domains),
@@ -88,10 +98,12 @@ async fn splices_cached_hosts_and_refuses_others() {
     assert_eq!(&got, b"echo:more");
     assert_eq!(stats.snapshot().https_connections, 1);
 
-    // A host that is not cached is not proxied (no open relay).
+    // Hosts outside cache-domains (for example an Encrypted Client Hello public name) are
+    // passed through too, as lancache's sniproxy does.
+    let hello = client_hello("ech-public.test");
     let mut c = TcpStream::connect(addr).await.unwrap();
-    c.write_all(&client_hello("bank.example")).await.unwrap();
-    let mut buf = [0u8; 16];
-    let n = c.read(&mut buf).await.unwrap_or(0);
-    assert_eq!(n, 0, "connection closed");
+    c.write_all(&hello).await.unwrap();
+    let mut got = vec![0u8; 5];
+    c.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"echo:");
 }

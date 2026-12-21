@@ -37,6 +37,9 @@ the second PC's download speed should be close to your LAN speed.
 
 ## Troubleshooting
 
+First run `lancache --config <your config> diagnose` on the cache machine: it checks
+upstream DNS, lancache's DNS, the HTTP cache and HTTPS pass-through and says what fails.
+
 | Symptom | Likely cause |
 |---|---|
 | `nslookup` doesn't return the cache IP | PC isn't using the cache for DNS (see above). |

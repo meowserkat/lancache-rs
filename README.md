@@ -35,6 +35,8 @@ including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update)
    lancache example-config > lancache.toml   # then set cache_ip
    lancache --config lancache.toml check-config
    ```
+   Once it is running, `lancache --config lancache.toml diagnose` checks every part and
+   explains anything that fails.
 4. Run it:
    - **Ubuntu:** `sudo lancache --config lancache.toml run`, or install it as a service (below).
    - **Windows:** from an Administrator prompt, `lancache.exe --config lancache.toml run`.

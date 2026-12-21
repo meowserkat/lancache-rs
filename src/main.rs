@@ -32,6 +32,8 @@ enum Command {
     CheckConfig,
     /// Print an example config file.
     ExampleConfig,
+    /// Check a running cache (DNS, HTTP, HTTPS) from this machine and explain what fails.
+    Diagnose,
     /// Install, remove or run the background service (systemd on Linux, a Windows service).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -94,6 +96,10 @@ async fn real_main(cli: Cli) -> Result<()> {
                 app.domains.services().join(", ")
             );
             Ok(())
+        }
+        Command::Diagnose => {
+            let cfg = Config::load(&path)?;
+            lancache_rs::diagnose::run(&cfg).await
         }
         Command::Service(ServiceCommand::Install) => service::install(&path),
         Command::Service(ServiceCommand::Uninstall) => service::uninstall(),

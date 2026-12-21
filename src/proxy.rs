@@ -129,6 +129,22 @@ pub fn request_host<B>(req: &Request<B>) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// An error and all its causes, so the log says *why* a request failed
+/// (for example "dns error: no address found" instead of "error sending request").
+pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let s = c.to_string();
+        if !out.contains(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cur = c.source();
+    }
+    out
+}
+
 fn is_steam_client(headers: &HeaderMap) -> bool {
     headers
         .get(header::USER_AGENT)
@@ -173,6 +189,7 @@ fn upstream_headers(client: &HeaderMap, cached: bool) -> HeaderMap {
         }
         out.append(name.clone(), value.clone());
     }
+    out.insert(PROCESSED_BY, HeaderValue::from_static(SERVER_NAME));
     out
 }
 
@@ -272,13 +289,28 @@ impl Proxy {
         self.stats.http_request();
         let method = req.method().clone();
         let uri = req.uri().clone();
-        Ok(match self.route(req).await {
+        let host = request_host(&req).unwrap_or_default();
+        let range = header_str(req.headers(), header::RANGE).unwrap_or_default();
+        let resp = match self.route(req).await {
             Ok(r) => r,
             Err(e) => {
-                warn!(%peer, %method, %uri, "request failed: {e:#}");
+                warn!(%peer, %method, %host, %uri, "request failed: {e:#}");
                 full(StatusCode::BAD_GATEWAY, format!("lancache: {e:#}\n"))
             }
-        })
+        };
+        let cache = resp
+            .headers()
+            .get(CACHE_STATUS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-");
+        info!(
+            target: "lancache::access",
+            "{} {method} http://{host}{} {} {cache} range={range:?}",
+            peer.ip(),
+            uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
+            resp.status().as_u16(),
+        );
+        Ok(resp)
     }
 
     fn is_self(&self, host: &str) -> bool {
@@ -295,27 +327,40 @@ impl Proxy {
             return Ok(full(StatusCode::BAD_REQUEST, "missing Host header\n"));
         };
         let path = req.uri().path().to_string();
+        // Steam checks the cache with this, using its own hostname (lancache.steamcontent.com),
+        // so answer it for every host, as lancache does.
+        if path == "/lancache-heartbeat" {
+            let mut r = full(StatusCode::NO_CONTENT, "");
+            add_our_headers(r.headers_mut(), "HEARTBEAT");
+            r.headers_mut().insert(
+                "access-control-expose-headers",
+                HeaderValue::from_static("*"),
+            );
+            r.headers_mut()
+                .insert("access-control-allow-origin", HeaderValue::from_static("*"));
+            return Ok(r);
+        }
         if self.is_self(&host) {
-            if path == "/lancache-heartbeat" {
-                let mut r = full(StatusCode::NO_CONTENT, "");
-                add_our_headers(r.headers_mut(), "HEARTBEAT");
-                return Ok(r);
-            }
             return Ok(full(
                 StatusCode::NOT_FOUND,
                 "this is a lancache-rs server\n",
             ));
         }
+        // A request that already went through this cache would loop forever.
+        if req.headers().contains_key(PROCESSED_BY) {
+            return Ok(full(
+                StatusCode::LOOP_DETECTED,
+                "request looped back to lancache; check upstream_dns\n",
+            ));
+        }
+        // Like lancache: Steam is recognized by user agent, known CDNs by hostname, and any
+        // other host our DNS sent here is cached under its own name.
         let service = if is_steam_client(req.headers()) {
             "steam".to_string()
         } else if let Some(s) = self.domains.lookup(&host) {
             s.to_string()
         } else {
-            debug!(%host, "refusing host that is not in cache-domains");
-            return Ok(full(
-                StatusCode::FORBIDDEN,
-                "host is not cached by lancache\n",
-            ));
+            host.clone()
         };
 
         let path_q = req
@@ -333,6 +378,11 @@ impl Proxy {
         let range = match *req.method() {
             Method::GET | Method::HEAD => parse_range(range.as_deref()),
             _ => None,
+        };
+        let range = if path == "/server-status" {
+            None
+        } else {
+            range
         };
         let Some(range) = range else {
             return self.passthrough(req, &url).await;
@@ -373,7 +423,7 @@ impl Proxy {
             .body(body)
             .send()
             .await
-            .with_context(|| format!("fetching {url}"))?;
+            .map_err(|e| anyhow!("fetching {url}: {}", error_chain(&e)))?;
         Ok(reqwest_to_hyper(resp, "BYPASS"))
     }
 
@@ -395,7 +445,14 @@ impl Proxy {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(anyhow!("fetching {}: {}", job.url, last_err.unwrap()))
+        Err(anyhow!(
+            "fetching {}: {}",
+            job.url,
+            last_err
+                .as_ref()
+                .map(|e| error_chain(e))
+                .unwrap_or_default()
+        ))
     }
 
     fn meta_from(&self, job: &Job, total: u64, h: &HeaderMap) -> Meta {
@@ -733,7 +790,7 @@ impl SliceFetcher {
                     resp = Some(r);
                     break;
                 }
-                Err(e) => warn!(url = %self.job.url, "slice fetch failed: {e}"),
+                Err(e) => warn!(url = %self.job.url, "slice fetch failed: {}", error_chain(&e)),
             }
         }
         let resp = resp.ok_or_else(|| anyhow!("could not fetch {}", self.job.url))?;

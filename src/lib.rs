@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod diagnose;
 pub mod dns;
 pub mod domains;
 pub mod net;

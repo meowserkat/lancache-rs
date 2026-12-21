@@ -140,7 +140,7 @@ impl SniProxy {
             let this = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = this.handle(stream).await {
-                    debug!(%peer, "https pass-through: {e:#}");
+                    warn!(%peer, "https pass-through failed: {e:#}");
                 }
             });
         }
@@ -167,9 +167,12 @@ impl SniProxy {
         .await
         .context("timed out waiting for ClientHello")??;
         let host = host.ok_or_else(|| anyhow!("no SNI hostname"))?;
-        if self.domains.lookup(&host).is_none() {
-            bail!("refusing {host}: not in cache-domains");
-        }
+        // Like lancache's sniproxy, pass through whatever host the client named: our DNS only
+        // sends cached hostnames here, and clients using Encrypted Client Hello show a
+        // provider's public name rather than the real one. Lookups that point back at the
+        // cache itself are refused by `Upstream::lookup`.
+        let service = self.domains.lookup(&host).unwrap_or("other");
+        debug!(%host, service, "https pass-through");
         self.stats.https_connection();
         let ips = self.upstream.lookup(&host).await?;
         let mut server = None;
@@ -191,7 +194,8 @@ impl SniProxy {
         let _ = server.set_nodelay(true);
         let _ = client.set_nodelay(true);
         server.write_all(&buf).await?;
-        tokio::io::copy_bidirectional(&mut client, &mut server).await?;
+        // Resets at the end of a connection are normal; nothing to report.
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
         Ok(())
     }
 }

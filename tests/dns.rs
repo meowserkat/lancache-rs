@@ -136,3 +136,19 @@ async fn dead_upstream_gives_servfail() {
     let r = ask_udp(addr, &query(6, "example.com", 1)).await;
     assert_eq!(r[3] & 0x0f, 2, "SERVFAIL");
 }
+
+#[tokio::test]
+async fn answers_quickly_when_one_upstream_is_dead() {
+    let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    let up = fake_upstream().await;
+    let (addr, _) = start(vec![dead_addr, up]).await;
+    let started = std::time::Instant::now();
+    let r = ask_udp(addr, &query(7, "example.com", 1)).await;
+    assert_eq!(last_ip(&r), [93, 184, 216, 34]);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "upstreams are asked in parallel"
+    );
+}

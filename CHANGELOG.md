@@ -4,6 +4,28 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.8] - 2026-12-21
+
+### Fixed
+- Steam's cache check (`/lancache-heartbeat`) is now answered for every hostname, as
+  lancache does. Before, Steam's check on `lancache.steamcontent.com` was sent to the
+  internet and failed, so Steam reported no connection and downloads timed out.
+- Hosts outside cache-domains are proxied and cached under their own name instead of being
+  refused, matching lancache.
+- HTTPS pass-through no longer refuses hostnames outside cache-domains, so clients using
+  Encrypted Client Hello keep working.
+- DNS forwarding asks all `upstream_dns` servers at once and uses the first answer, so one
+  slow or blocked server no longer delays every lookup by 3 seconds.
+
+### Added
+- `lancache diagnose`: checks upstream DNS, lancache's DNS, the HTTP cache and HTTPS
+  pass-through on a running cache and says what fails and why.
+- A request log line for every HTTP request (`lancache::access`), and warnings with the full
+  cause when DNS forwarding, a CDN fetch or HTTPS pass-through fails.
+- Loop protection: requests are marked with `X-LanCache-Processed-By`; a request that comes
+  back to the cache gets `508 Loop Detected`.
+- `/server-status` (used by Steam) is never cached.
+
 ## [0.0.7] - 2026-12-21
 
 ### Added
