@@ -1,8 +1,8 @@
 [package]
 name = "lancache-rs"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "LAN party download cache for Steam, Epic, Battle.net and Windows Update"
 license = "MIT"
 repository = "https://github.com/meowserkat/lancache-rs"
@@ -13,3 +13,27 @@ name = "lancache"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+hex = "0.4.3"
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "http1"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[target."cfg(windows)".dependencies]
+windows-service = "0.8.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
