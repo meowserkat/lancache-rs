@@ -13,6 +13,7 @@ use crate::dns::DnsServer;
 use crate::domains::{self, DomainMap};
 use crate::net::{bind_tcp, bind_udp};
 use crate::proxy::Proxy;
+use crate::sni::SniProxy;
 use crate::stats::Stats;
 use crate::upstream::Upstream;
 
@@ -82,6 +83,19 @@ impl App {
             )?);
             tasks.spawn(proxy.serve(listener));
             info!(%addr, cache_dir = %cfg.cache_dir.display(), "HTTP cache listening");
+        }
+
+        if cfg.https_passthrough.enabled {
+            let addr = SocketAddr::new(ip, cfg.https_passthrough.port);
+            let listener = bind_tcp(addr, "HTTPS pass-through").await?;
+            let sni = Arc::new(SniProxy {
+                domains: self.domains.clone(),
+                upstream: self.upstream.clone(),
+                upstream_port: cfg.https_passthrough.upstream_port,
+                stats: self.stats.clone(),
+            });
+            tasks.spawn(sni.serve(listener));
+            info!(%addr, "HTTPS pass-through listening");
         }
 
         info!(

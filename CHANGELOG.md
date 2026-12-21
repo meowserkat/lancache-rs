@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.4] - 2026-12-21
+
+### Added
+- HTTPS pass-through on port 443. The hostname is read from the TLS ClientHello (SNI) and
+  the connection is passed to the real server unchanged, so logins and manifests on cached
+  hostnames keep working. Hostnames outside cache-domains are refused.
+
 ## [0.0.3] - 2026-12-21
 
 ### Added
