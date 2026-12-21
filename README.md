@@ -20,8 +20,8 @@ the pieces into one binary that also runs on Windows, with no Docker needed.
 | Stats page | 8081 (localhost) | JSON with bytes served from cache vs internet per service, hit ratio and cache size. |
 
 Services covered are whatever cache-domains lists (27 services at the time of writing),
-including `steam`, `epicgames`, `blizzard`, `windowsupdates`, `riot`, `origin`/EA, `uplay`,
-`xboxlive` and `wsus`. You can limit them with `enabled_services` / `disabled_services`.
+including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update), `riot`,
+`origin` (EA), `uplay` (Ubisoft), `xboxlive`, `rockstar` and `nintendo`. You can limit them with `enabled_services` / `disabled_services`.
 
 ## Quick start
 

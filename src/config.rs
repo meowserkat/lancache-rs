@@ -271,7 +271,7 @@ port = 443
 [cache_domains]
 # url = "https://raw.githubusercontent.com/uklans/cache-domains/master"
 # path = "/opt/cache-domains"     # use a local copy instead of downloading
-# enabled_services = ["steam", "epicgames", "blizzard", "windowsupdates"]
+# enabled_services = ["steam", "epicgames", "blizzard", "wsus"]
 disabled_services = []
 
 [stats]
