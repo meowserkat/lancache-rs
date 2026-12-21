@@ -4,7 +4,21 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
-## [0.0.2] - 2026-12-21
+## [0.0.3] - 2026-12-21
+
+### Added
+- Caching HTTP proxy on port 80 for every cache-domains service (Steam, Epic, Battle.net,
+  Windows Update and the rest). Downloads are stored on disk in 1 MiB slices, so range
+  requests, resumed downloads and several PCs share one copy.
+- Only one PC fetches each slice from the internet; the others wait and read it from disk.
+- Steam clients are recognized by their user agent, like lancache does.
+- Query strings (CDN auth tokens) are left out of the cache key.
+- CDNs that ignore Range requests are streamed to the client and stored at the same time.
+- Error replies and replies without a length pass through uncached.
+- Upstream lookups use `upstream_dns` directly and refuse to loop back to the cache.
+- `/lancache-heartbeat` on the cache IP answers 204.
+
+ - 2026-12-21
 
 ### Added
 - DNS server (UDP and TCP). Hostnames from the cache-domains lists are answered with the

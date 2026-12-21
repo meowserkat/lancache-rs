@@ -7,31 +7,41 @@ use anyhow::Result;
 use tokio::task::JoinSet;
 use tracing::info;
 
+use crate::cache::Cache;
 use crate::config::Config;
 use crate::dns::DnsServer;
 use crate::domains::{self, DomainMap};
 use crate::net::{bind_tcp, bind_udp};
+use crate::proxy::Proxy;
 use crate::stats::Stats;
+use crate::upstream::Upstream;
 
 /// Everything the running cache shares.
 pub struct App {
     pub cfg: Config,
     pub domains: Arc<DomainMap>,
     pub stats: Arc<Stats>,
+    pub cache: Arc<Cache>,
+    pub upstream: Upstream,
 }
 
 impl App {
     pub async fn new(cfg: Config) -> Result<Self> {
         let domains = Arc::new(domains::load(&cfg).await?);
-        Ok(Self::with_domains(cfg, domains))
+        Self::with_domains(cfg, domains)
     }
 
-    pub fn with_domains(cfg: Config, domains: Arc<DomainMap>) -> Self {
-        Self {
+    pub fn with_domains(cfg: Config, domains: Arc<DomainMap>) -> Result<Self> {
+        let own_ips = vec![IpAddr::V4(cfg.cache_ip), cfg.listen_ip()];
+        let upstream = Upstream::new(&cfg.upstream_dns, own_ips)?;
+        let cache = Arc::new(Cache::new(&cfg.cache_dir, cfg.slice_size()));
+        Ok(Self {
             cfg,
             domains,
             stats: Arc::new(Stats::default()),
-        }
+            cache,
+            upstream,
+        })
     }
 
     /// Bind every listener, then serve until `shutdown` completes or a listener fails.
@@ -58,6 +68,20 @@ impl App {
             tasks.spawn(server.clone().serve_udp(udp));
             tasks.spawn(server.serve_tcp(tcp));
             info!(%addr, "DNS server listening");
+        }
+
+        if cfg.http.enabled {
+            let addr = SocketAddr::new(ip, cfg.http.port);
+            let listener = bind_tcp(addr, "HTTP").await?;
+            let proxy = Arc::new(Proxy::new(
+                cfg.clone(),
+                self.domains.clone(),
+                self.cache.clone(),
+                self.upstream.clone(),
+                self.stats.clone(),
+            )?);
+            tasks.spawn(proxy.serve(listener));
+            info!(%addr, cache_dir = %cfg.cache_dir.display(), "HTTP cache listening");
         }
 
         info!(

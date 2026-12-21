@@ -1,0 +1,360 @@
+//! End-to-end tests of the caching proxy against a fake CDN.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use lancache_rs::cache::Cache;
+use lancache_rs::config::Config;
+use lancache_rs::domains::DomainMap;
+use lancache_rs::proxy::Proxy;
+use lancache_rs::stats::Stats;
+use lancache_rs::upstream::Upstream;
+use tokio::net::TcpListener;
+
+const SIZE: usize = 3 * 1024 * 1024 + 512 * 1024 + 123;
+
+fn content() -> Vec<u8> {
+    (0..SIZE).map(|i| ((i * 7 + i / 251) % 256) as u8).collect()
+}
+
+type Counts = Arc<Mutex<HashMap<String, usize>>>;
+
+struct Cdn {
+    port: u16,
+    counts: Counts,
+}
+
+impl Cdn {
+    fn hits(&self, path: &str) -> usize {
+        *self.counts.lock().unwrap().get(path).unwrap_or(&0)
+    }
+}
+
+type CdnBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+async fn cdn_handle(
+    req: Request<Incoming>,
+    data: Arc<Vec<u8>>,
+    counts: Counts,
+) -> Result<Response<CdnBody>, Infallible> {
+    let path = req.uri().path().to_string();
+    *counts.lock().unwrap().entry(path.clone()).or_default() += 1;
+    let full = |status: u16, body: Bytes| {
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/octet-stream")
+            .header("etag", "\"abc\"")
+            .body(Full::new(body).boxed())
+            .unwrap()
+    };
+    let range = req
+        .headers()
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+    Ok(match path.as_str() {
+        "/range/file" | "/steam/depot/1/chunk/abc" => match range {
+            Some((a, b)) => {
+                let b = b.min(SIZE - 1);
+                let mut r = full(206, Bytes::copy_from_slice(&data[a..=b]));
+                r.headers_mut().insert(
+                    "content-range",
+                    format!("bytes {a}-{b}/{SIZE}").parse().unwrap(),
+                );
+                r
+            }
+            None => full(200, Bytes::copy_from_slice(&data)),
+        },
+        "/norange/file" => full(200, Bytes::copy_from_slice(&data)),
+        "/chunked" => {
+            let s = futures_util::stream::iter(vec![
+                Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"hello "))),
+                Ok(Frame::data(Bytes::from_static(b"world"))),
+            ]);
+            Response::new(StreamBody::new(s).boxed())
+        }
+        _ => full(404, Bytes::from_static(b"not found")),
+    })
+}
+
+async fn start_cdn() -> Cdn {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let data = Arc::new(content());
+    let counts: Counts = Arc::default();
+    let c2 = counts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let data = data.clone();
+            let counts = c2.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| cdn_handle(req, data.clone(), counts.clone()));
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    Cdn { port, counts }
+}
+
+struct Harness {
+    cdn: Cdn,
+    proxy: SocketAddr,
+    stats: Arc<Stats>,
+    client: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+async fn start() -> Harness {
+    let cdn = start_cdn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config::from_toml(&format!(
+        "cache_ip = \"10.255.255.1\"\ncache_dir = {:?}\n[http]\nupstream_port = {}\n",
+        dir.path().display().to_string(),
+        cdn.port
+    ))
+    .unwrap();
+    let mut domains = DomainMap::new();
+    domains.add_list("testcdn", "cdn.test\n");
+    let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let upstream = Upstream::new(&cfg.upstream_dns, vec![])
+        .unwrap()
+        .with_overrides(HashMap::from([
+            ("cdn.test".to_string(), lo),
+            ("steamcdn.test".to_string(), lo),
+        ]));
+    let stats = Arc::new(Stats::default());
+    let cache = Arc::new(Cache::new(&cfg.cache_dir, cfg.slice_size()));
+    let proxy =
+        Arc::new(Proxy::new(cfg, Arc::new(domains), cache, upstream, stats.clone()).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(proxy.serve(listener));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("cdn.test", addr)
+        .resolve("steamcdn.test", addr)
+        .resolve("other.test", addr)
+        .build()
+        .unwrap();
+    Harness {
+        cdn,
+        proxy: addr,
+        stats,
+        client,
+        _dir: dir,
+    }
+}
+
+impl Harness {
+    fn url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.proxy.port())
+    }
+
+    async fn get(&self, path: &str, range: Option<&str>) -> reqwest::Response {
+        let mut r = self.client.get(self.url("cdn.test", path));
+        if let Some(range) = range {
+            r = r.header("range", range);
+        }
+        r.send().await.unwrap()
+    }
+}
+
+fn status_of(r: &reqwest::Response) -> String {
+    r.headers()
+        .get("x-lancache-status")
+        .map(|v| v.to_str().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn second_download_comes_from_cache() {
+    let h = start().await;
+    let data = content();
+
+    let r = h.get("/range/file?token=1", None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(status_of(&r), "MISS");
+    assert_eq!(r.headers()["content-length"], SIZE.to_string().as_str());
+    assert_eq!(r.headers()["etag"], "\"abc\"");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    let first_hits = h.cdn.hits("/range/file");
+    assert_eq!(first_hits, 4, "one range request per 1 MiB slice");
+
+    // Different query string (auth token), same content: served from the cache.
+    let r = h.get("/range/file?token=2", None).await;
+    assert_eq!(status_of(&r), "HIT");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    assert_eq!(h.cdn.hits("/range/file"), first_hits, "no new CDN requests");
+
+    let snap = h.stats.snapshot();
+    assert_eq!(snap.miss_bytes, SIZE as u64);
+    assert_eq!(snap.hit_bytes, SIZE as u64);
+}
+
+#[tokio::test]
+async fn range_requests() {
+    let h = start().await;
+    let data = content();
+
+    let r = h.get("/range/file", Some("bytes=1048000-2100000")).await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(
+        r.headers()["content-range"],
+        format!("bytes 1048000-2100000/{SIZE}").as_str()
+    );
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[1048000..=2100000]);
+
+    let r = h.get("/range/file", Some("bytes=-100")).await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[SIZE - 100..]);
+
+    let r = h.get("/range/file", Some(&format!("bytes={SIZE}-"))).await;
+    assert_eq!(r.status(), 416);
+    assert_eq!(
+        r.headers()["content-range"],
+        format!("bytes */{SIZE}").as_str()
+    );
+
+    // The whole file now only needs the slices that were not fetched yet.
+    let before = h.cdn.hits("/range/file");
+    let r = h.get("/range/file", None).await;
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    assert!(h.cdn.hits("/range/file") - before <= 1);
+}
+
+#[tokio::test]
+async fn cdn_without_range_support() {
+    let h = start().await;
+    let data = content();
+    let r = h.get("/norange/file", None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    assert_eq!(h.cdn.hits("/norange/file"), 1);
+
+    let r = h.get("/norange/file", Some("bytes=10-19")).await;
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[10..20]);
+    let r = h.get("/norange/file", None).await;
+    assert_eq!(status_of(&r), "HIT");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    assert_eq!(h.cdn.hits("/norange/file"), 1, "served from cache");
+}
+
+#[tokio::test]
+async fn errors_and_unknown_lengths_pass_through() {
+    let h = start().await;
+    for _ in 0..2 {
+        let r = h.get("/missing", None).await;
+        assert_eq!(r.status(), 404);
+        assert_eq!(status_of(&r), "BYPASS");
+    }
+    assert_eq!(h.cdn.hits("/missing"), 2, "errors are not cached");
+
+    let r = h.get("/chunked", None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "hello world");
+
+    let r = h
+        .client
+        .post(h.url("cdn.test", "/missing"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(h.cdn.hits("/missing"), 3);
+}
+
+#[tokio::test]
+async fn unknown_hosts_are_refused_but_steam_is_recognized() {
+    let h = start().await;
+    let r = h
+        .client
+        .get(h.url("other.test", "/range/file"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Steam clients are recognized by user agent, whatever host they ask for.
+    let r = h
+        .client
+        .get(h.url("steamcdn.test", "/steam/depot/1/chunk/abc"))
+        .header("user-agent", "Valve/Steam HTTP Client 1.0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().len(), SIZE);
+    assert!(h.stats.snapshot().services.contains_key("steam"));
+}
+
+#[tokio::test]
+async fn many_clients_share_one_download() {
+    let h = Arc::new(start().await);
+    let data = Arc::new(content());
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let h = h.clone();
+        let data = data.clone();
+        tasks.push(tokio::spawn(async move {
+            let r = h.get("/range/file", None).await;
+            assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(
+        h.cdn.hits("/range/file"),
+        4,
+        "each slice fetched from the CDN once"
+    );
+}
+
+#[tokio::test]
+async fn head_and_heartbeat() {
+    let h = start().await;
+    let r = h
+        .client
+        .head(h.url("cdn.test", "/range/file"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(status_of(&r), "BYPASS", "not cached yet");
+    h.get("/range/file", None).await.bytes().await.unwrap();
+    let r = h
+        .client
+        .head(h.url("cdn.test", "/range/file"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status_of(&r), "HIT");
+    assert_eq!(r.headers()["content-length"], SIZE.to_string().as_str());
+
+    let r = h
+        .client
+        .get(format!(
+            "http://127.0.0.1:{}/lancache-heartbeat",
+            h.proxy.port()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert!(r.headers().contains_key("x-lancache-processed-by"));
+}
