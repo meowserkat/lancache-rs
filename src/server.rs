@@ -1,7 +1,17 @@
 //! Starts every enabled part of the cache and runs until shutdown.
 
+use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::{Request, Response};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpListener;
 
 use anyhow::Result;
 use tokio::task::JoinSet;
@@ -14,7 +24,7 @@ use crate::domains::{self, DomainMap};
 use crate::net::{bind_tcp, bind_udp};
 use crate::proxy::Proxy;
 use crate::sni::SniProxy;
-use crate::stats::Stats;
+use crate::stats::{Stats, human_bytes};
 use crate::upstream::Upstream;
 
 /// Everything the running cache shares.
@@ -98,6 +108,51 @@ impl App {
             info!(%addr, "HTTPS pass-through listening");
         }
 
+        // Cache size limit: check at startup and every 10 minutes.
+        {
+            let cache = self.cache.clone();
+            let stats = self.stats.clone();
+            let max = cfg.cache_max_size_gb.saturating_mul(1_000_000_000);
+            tasks.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(600));
+                loop {
+                    tick.tick().await;
+                    let (size, removed) = cache.evict(max).await;
+                    stats.set_cache_size(size);
+                    if removed > 0 {
+                        info!(removed, size = %human_bytes(size), "cache over its size limit; removed least recently used downloads");
+                    }
+                }
+            });
+        }
+
+        if let Some(addr) = cfg.stats_listen() {
+            let listener = bind_tcp(addr, "stats page").await?;
+            tasks.spawn(serve_stats(listener, self.stats.clone()));
+            info!("stats page at http://{addr}/");
+        }
+
+        if cfg.stats.log_interval_secs > 0 {
+            let stats = self.stats.clone();
+            let every = Duration::from_secs(cfg.stats.log_interval_secs);
+            tasks.spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let s = stats.snapshot();
+                    info!(
+                        "stats: served {} from cache, {} from internet ({:.0}% hit), cache size {}, {} DNS answers to cache",
+                        human_bytes(s.hit_bytes),
+                        human_bytes(s.miss_bytes),
+                        s.hit_ratio * 100.0,
+                        human_bytes(s.cache_size_bytes),
+                        s.dns_cached_answers
+                    );
+                }
+            });
+        }
+
         info!(
             "lancache {} ready: cache IP {}",
             env!("CARGO_PKG_VERSION"),
@@ -116,7 +171,28 @@ impl App {
     }
 }
 
-/// True if `ip` is an address clients reach the cache itself on.
-pub fn is_cache_address(cfg: &Config, ip: IpAddr) -> bool {
-    ip == IpAddr::V4(cfg.cache_ip) || ip == IpAddr::V4(Ipv4Addr::LOCALHOST)
+/// Serve the stats snapshot as JSON on every request.
+async fn serve_stats(listener: TcpListener, stats: Arc<Stats>) -> Result<()> {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let stats = stats.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |_req: Request<Incoming>| {
+                let body = serde_json::to_vec_pretty(&stats.snapshot()).unwrap_or_default();
+                async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
+    }
 }

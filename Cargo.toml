@@ -1,6 +1,6 @@
 [package]
 name = "lancache-rs"
-version = "0.0.4"
+version = "0.0.5"
 edition = "2024"
 rust-version = "1.88"
 description = "LAN party download cache for Steam, Epic, Battle.net and Windows Update"
@@ -36,4 +36,6 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 windows-service = "0.8.1"
 
 [dev-dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
+serde_json = "1.0.157"
 tempfile = "3.27.0"

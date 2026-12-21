@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.5] - 2026-12-21
+
+### Added
+- Cache size limit (`cache_max_size_gb`): checked at startup and every 10 minutes; the least
+  recently used downloads are removed until the cache is under 90% of the limit. Temp files
+  left by a crash are cleaned up.
+- Stats page (JSON) at `stats.listen`, default `http://127.0.0.1:8081/`: bytes served from
+  cache and from the internet per service, hit ratio, cache size, DNS counts.
+- A stats summary in the log every `stats.log_interval_secs` (default 5 minutes).
+
 ## [0.0.4] - 2026-12-21
 
 ### Added
