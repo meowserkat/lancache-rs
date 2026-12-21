@@ -17,7 +17,7 @@ the pieces into one binary that also runs on Windows, with no Docker needed.
 | DNS server | 53 | Answers the download hostnames of supported services with the cache's IP, using the community [cache-domains](https://github.com/uklans/cache-domains) lists. Forwards everything else to your normal DNS (`upstream_dns`). |
 | Caching proxy | 80 | Launchers download over plain HTTP. Each file is stored on disk in 1 MiB slices; slices already stored are served from disk, missing ones are fetched once from the real CDN, even when many PCs ask at the same time. |
 | HTTPS pass-through | 443 | HTTPS can't be cached, so connections to cached hostnames are passed to the real server unchanged (logins, manifests). |
-| Stats page | 8081 (localhost) | JSON with bytes served from cache vs internet per service, hit ratio and cache size. |
+| Admin page | 9581 (localhost) | Live dashboard at `http://127.0.0.1:9581/`: bytes served from cache vs internet per service, hit rate and cache size. JSON at `/api/stats`. |
 
 Services covered are whatever cache-domains lists (27 services at the time of writing),
 including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update), `riot`,
@@ -26,8 +26,10 @@ including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update)
 ## Quick start
 
 1. Give the cache machine a fixed LAN IP (for example `192.168.1.10`) and a big disk.
-2. Download `lancache` (or `lancache.exe`) from the latest CI run's artifacts, or build it:
-   `cargo build --release`.
+2. Download the latest release from the
+   [Releases page](https://github.com/meowserkat/lancache-rs/releases): `lancache.exe` for
+   Windows (no installer, nothing else needed) or the `linux-x64.tar.gz` for Ubuntu 22.04+.
+   Or build it yourself with `cargo build --release`.
 3. Write a config file:
    ```sh
    lancache example-config > lancache.toml   # then set cache_ip
@@ -87,7 +89,7 @@ lancache-rs tells you what is likely holding the port. The usual suspects:
 | `cache_dir` | `/var/cache/lancache` or `C:\ProgramData\lancache\cache` | Where downloads are stored. |
 | `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this. |
 | `cache_domains.enabled_services` | all | Only cache these services. |
-| `stats.listen` | `127.0.0.1:8081` | JSON stats page; `""` turns it off. |
+| `stats.listen` | `127.0.0.1:9581` | Admin page. `0.0.0.0:9581` opens it to the LAN; `""` turns it off. |
 
 Logging detail can be raised with `LANCACHE_LOG=debug`.
 
@@ -98,6 +100,11 @@ cargo test        # unit and end-to-end tests (fake CDN, fake DNS)
 cargo clippy --all-targets -- -D warnings
 ```
 CI builds and tests on Ubuntu and Windows for every push.
+
+To publish a release: bump `version` in `Cargo.toml` and the CHANGELOG, push, then on GitHub
+choose **Releases > Draft a new release**, create tag `vX.Y.Z` (matching `Cargo.toml`) on
+`main`, and publish. The Release workflow builds the Windows and Ubuntu downloads and
+attaches them to the release.
 
 ## Status
 

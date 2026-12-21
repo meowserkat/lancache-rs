@@ -138,7 +138,7 @@ pub struct StatsConfig {
 impl Default for StatsConfig {
     fn default() -> Self {
         Self {
-            listen: "127.0.0.1:8081".to_string(),
+            listen: "127.0.0.1:9581".to_string(),
             log_interval_secs: 300,
         }
     }
@@ -207,7 +207,7 @@ impl Config {
             self.stats
                 .listen
                 .parse::<SocketAddr>()
-                .context("stats.listen must look like 127.0.0.1:8081")?;
+                .context("stats.listen must look like 127.0.0.1:9581")?;
         }
         Ok(())
     }
@@ -275,7 +275,8 @@ port = 443
 disabled_services = []
 
 [stats]
-listen = "127.0.0.1:8081"
+# Admin web page. Use "0.0.0.0:9581" to open it from other PCs on the LAN.
+listen = "127.0.0.1:9581"
 log_interval_secs = 300
 "#;
 

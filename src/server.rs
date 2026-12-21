@@ -127,9 +127,9 @@ impl App {
         }
 
         if let Some(addr) = cfg.stats_listen() {
-            let listener = bind_tcp(addr, "stats page").await?;
+            let listener = bind_tcp(addr, "admin page").await?;
             tasks.spawn(serve_stats(listener, self.stats.clone()));
-            info!("stats page at http://{addr}/");
+            info!("admin page at http://{addr}/");
         }
 
         if cfg.stats.log_interval_secs > 0 {
@@ -171,7 +171,9 @@ impl App {
     }
 }
 
-/// Serve the stats snapshot as JSON on every request.
+const DASHBOARD: &str = include_str!("dashboard.html");
+
+/// Admin web page: the dashboard at `/`, the JSON stats at `/api/stats`.
 async fn serve_stats(listener: TcpListener, stats: Arc<Stats>) -> Result<()> {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -179,13 +181,29 @@ async fn serve_stats(listener: TcpListener, stats: Arc<Stats>) -> Result<()> {
         };
         let stats = stats.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |_req: Request<Incoming>| {
-                let body = serde_json::to_vec_pretty(&stats.snapshot()).unwrap_or_default();
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let (status, ctype, body) = match req.uri().path() {
+                    "/" | "/index.html" => (
+                        200,
+                        "text/html; charset=utf-8",
+                        Bytes::from_static(DASHBOARD.as_bytes()),
+                    ),
+                    "/api/stats" => (
+                        200,
+                        "application/json",
+                        Bytes::from(
+                            serde_json::to_vec_pretty(&stats.snapshot()).unwrap_or_default(),
+                        ),
+                    ),
+                    _ => (404, "text/plain", Bytes::from_static(b"not found\n")),
+                };
                 async move {
                     Ok::<_, Infallible>(
                         Response::builder()
-                            .header("content-type", "application/json")
-                            .body(Full::new(Bytes::from(body)))
+                            .status(status)
+                            .header("content-type", ctype)
+                            .header("cache-control", "no-store")
+                            .body(Full::new(body))
                             .unwrap(),
                     )
                 }

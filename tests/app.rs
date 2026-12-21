@@ -81,7 +81,7 @@ listen = "127.0.0.1:{stats}"
     assert_eq!(r.status(), 204);
 
     let s: serde_json::Value = client
-        .get(format!("http://127.0.0.1:{stats}/"))
+        .get(format!("http://127.0.0.1:{stats}/api/stats"))
         .send()
         .await
         .unwrap()
@@ -90,6 +90,19 @@ listen = "127.0.0.1:{stats}"
         .unwrap();
     assert_eq!(s["dns_cached_answers"], 1);
     assert_eq!(s["version"], env!("CARGO_PKG_VERSION"));
+
+    let page = client
+        .get(format!("http://127.0.0.1:{stats}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        page.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(page.text().await.unwrap().contains("lancache-rs"));
 
     tx.send(()).unwrap();
     run.await.unwrap().unwrap();

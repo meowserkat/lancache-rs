@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.7] - 2026-12-21
+
+### Added
+- Admin web page with a live dashboard (bytes from cache vs internet, hit rate, cache size,
+  per-service table). JSON stays available at `/api/stats`.
+- Downloads on the GitHub Releases page: a standalone `lancache.exe` (and a zip with docs and
+  an example config) for Windows, and a `.tar.gz` for Ubuntu 22.04 and newer.
+
+### Changed
+- The admin page moved to port **9581** (`stats.listen`, default `127.0.0.1:9581`).
+- `lancache.exe` no longer needs the Visual C++ Redistributable.
+
 ## [0.0.6] - 2026-12-21
 
 ### Added

@@ -10,7 +10,7 @@
       `sc query lancache` on Windows).
 - [ ] **Pre-fill the cache:** on one PC that uses the cache, install the games everyone will
       play. Each byte downloaded once is served from the cache afterwards.
-      Check the stats page: `curl http://127.0.0.1:8081/` on the cache machine.
+      Check the admin page: open http://127.0.0.1:9581/ on the cache machine.
 
 ## Setting up on the night
 

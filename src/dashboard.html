@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lancache-rs</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1b1f24; --muted:#5b6470; --bg:#f6f7f9; --card:#fff; --line:#e2e5ea; --accent:#2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#e6e8eb; --muted:#9aa3ad; --bg:#0f1216; --card:#171b21; --line:#262c34; --accent:#60a5fa; } }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width:960px; margin:0 auto; padding:24px 16px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin-bottom:20px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin-bottom:20px; }
+  .tile { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .tile .label { color:var(--muted); font-size:13px; }
+  .tile .value { font-size:24px; font-weight:600; margin-top:4px; font-variant-numeric:tabular-nums; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
+  th { color:var(--muted); font-weight:500; font-size:13px; }
+  td.num, th.num { text-align:right; }
+  tr:last-child td { border-bottom:none; }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; min-width:80px; }
+  .bar > div { height:100%; background:var(--accent); }
+  .err { color:#dc2626; }
+</style>
+</head>
+<body>
+<main>
+  <h1>lancache-rs</h1>
+  <div class="sub" id="sub">Loading…</div>
+  <div class="tiles">
+    <div class="tile"><div class="label">Served from cache</div><div class="value" id="hit">–</div></div>
+    <div class="tile"><div class="label">Downloaded from internet</div><div class="value" id="miss">–</div></div>
+    <div class="tile"><div class="label">Cache hit rate</div><div class="value" id="ratio">–</div></div>
+    <div class="tile"><div class="label">Cache size on disk</div><div class="value" id="size">–</div></div>
+    <div class="tile"><div class="label">DNS answers to cache</div><div class="value" id="dns">–</div></div>
+    <div class="tile"><div class="label">HTTP requests</div><div class="value" id="req">–</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Service</th><th class="num">From cache</th><th class="num">From internet</th><th>Hit rate</th></tr></thead>
+    <tbody id="rows"><tr><td colspan="4">No downloads yet.</td></tr></tbody>
+  </table>
+</main>
+<script>
+function bytes(n) {
+  const u = ["B","KiB","MiB","GiB","TiB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + " " + u[i];
+}
+function pct(h, m) { return h + m ? Math.round(100 * h / (h + m)) : 0; }
+function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
+async function refresh() {
+  try {
+    const s = await (await fetch("api/stats", { cache: "no-store" })).json();
+    document.getElementById("sub").textContent = "Version " + s.version + " · updates every 5 seconds";
+    document.getElementById("hit").textContent = bytes(s.hit_bytes);
+    document.getElementById("miss").textContent = bytes(s.miss_bytes);
+    document.getElementById("ratio").textContent = Math.round(s.hit_ratio * 100) + "%";
+    document.getElementById("size").textContent = bytes(s.cache_size_bytes);
+    document.getElementById("dns").textContent = s.dns_cached_answers.toLocaleString();
+    document.getElementById("req").textContent = s.http_requests.toLocaleString();
+    const rows = document.getElementById("rows");
+    const names = Object.keys(s.services);
+    rows.replaceChildren();
+    if (!names.length) { const tr = document.createElement("tr"); tr.appendChild(cell("No downloads yet.")).colSpan = 4; rows.appendChild(tr); }
+    for (const name of names) {
+      const v = s.services[name], p = pct(v.hit_bytes, v.miss_bytes);
+      const tr = document.createElement("tr");
+      tr.append(cell(name), cell(bytes(v.hit_bytes), "num"), cell(bytes(v.miss_bytes), "num"));
+      const td = document.createElement("td"), bar = document.createElement("div"), fill = document.createElement("div");
+      bar.className = "bar"; fill.style.width = p + "%"; bar.appendChild(fill);
+      td.append(bar); td.title = p + "%"; tr.appendChild(td); rows.appendChild(tr);
+    }
+  } catch (e) {
+    const sub = document.getElementById("sub"); sub.textContent = "Can't reach lancache: " + e.message; sub.className = "sub err";
+    return;
+  }
+  document.getElementById("sub").className = "sub";
+}
+refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>
