@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
 use anyhow::Result;
 
 /// Name of the service on both systems.
