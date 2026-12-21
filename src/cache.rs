@@ -183,17 +183,31 @@ impl Cache {
             .unwrap_or(0)
     }
 
-    /// Remove least recently used objects until the cache is at most 90% of `max_bytes`.
-    /// Returns (bytes stored afterwards, objects removed).
-    pub async fn evict(&self, max_bytes: u64) -> (u64, usize) {
+    /// Remove least recently used objects until the cache is at most 90% of `max_bytes` and
+    /// at least `min_free_bytes` of disk space is free (lancache's CACHE_DISK_SIZE and
+    /// MIN_FREE_DISK). Returns (bytes stored afterwards, objects removed).
+    pub async fn evict(&self, max_bytes: u64, min_free_bytes: u64) -> (u64, usize) {
         let objects = self.objects();
+        let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let mut list = scan(&objects);
             let mut total: u64 = list.iter().map(|o| o.bytes).sum();
-            if total <= max_bytes {
+            let free = if min_free_bytes > 0 {
+                let _ = std::fs::create_dir_all(&root);
+                fs4::available_space(&root).unwrap_or(u64::MAX)
+            } else {
+                u64::MAX
+            };
+            let free_shortfall = min_free_bytes.saturating_sub(free);
+            if total <= max_bytes && free_shortfall == 0 {
                 return (total, 0);
             }
-            let target = max_bytes / 10 * 9;
+            let size_target = if total > max_bytes {
+                max_bytes / 10 * 9
+            } else {
+                total
+            };
+            let target = size_target.min(total.saturating_sub(free_shortfall));
             list.sort_by_key(|o| o.last_used);
             let mut removed = 0;
             for o in list {
@@ -329,7 +343,7 @@ mod tests {
         c.touch(&keys[0]).await;
         let before = c.size().await;
         let per_object = before / 3;
-        let (after, removed) = c.evict(per_object * 2 + 10).await;
+        let (after, removed) = c.evict(per_object * 2 + 10, 0).await;
         assert_eq!(removed, 2, "evict down to 90% of the limit");
         assert!(after <= per_object * 2);
         assert!(c.read_meta(&keys[0]).await.is_some());

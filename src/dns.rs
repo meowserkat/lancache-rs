@@ -3,7 +3,8 @@
 //! The wire format handling is deliberately small: we only need to read the question of a
 //! standard query and build A-record answers. Everything else is forwarded byte for byte.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,6 +103,62 @@ pub fn build_answer(pkt: &[u8], q: &Question, ips: &[Ipv4Addr], ttl: u32) -> Vec
     out
 }
 
+/// Domain used for the CNAME targets, as in lancache-dns (`LANCACHE_DNSDOMAIN`).
+pub const LANCACHE_DNSDOMAIN: &str = "cache.lancache.net";
+/// TTL of the CNAME records; lancache-dns's RPZ zone uses 60.
+const CNAME_TTL: u32 = 60;
+
+fn encode_name(name: &str, out: &mut Vec<u8>) {
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        let l = &label.as_bytes()[..label.len().min(63)];
+        out.push(l.len() as u8);
+        out.extend_from_slice(l);
+    }
+    out.push(0);
+}
+
+/// Answer the way lancache-dns does: the queried name is a CNAME to
+/// `<service>.cache.lancache.net`, which has A records for the cache. Other record types
+/// (AAAA and so on) get only the CNAME, so clients fall back to IPv4 and reach the cache.
+pub fn build_lancache_answer(
+    pkt: &[u8],
+    q: &Question,
+    service: &str,
+    ips: &[Ipv4Addr],
+    ttl: u32,
+) -> Vec<u8> {
+    let with_a = q.qtype == TYPE_A || q.qtype == TYPE_ANY;
+    let a_count = if with_a { ips.len() } else { 0 };
+    let mut out = Vec::with_capacity(q.end + 64 + a_count * 16);
+    out.extend_from_slice(&pkt[0..2]);
+    let rd = pkt[2] & 0x01;
+    out.push(0x80 | rd); // QR, RD copied (not authoritative, like a forwarding resolver)
+    out.push(0x80); // RA, rcode 0
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&((1 + a_count) as u16).to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&pkt[12..q.end]);
+    // CNAME record
+    out.extend_from_slice(&[0xc0, 0x0c]);
+    out.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&CNAME_TTL.to_be_bytes());
+    let mut target = Vec::new();
+    encode_name(&format!("{service}.{LANCACHE_DNSDOMAIN}"), &mut target);
+    out.extend_from_slice(&(target.len() as u16).to_be_bytes());
+    let target_offset = out.len() as u16;
+    out.extend_from_slice(&target);
+    for ip in ips.iter().take(a_count) {
+        out.extend_from_slice(&(0xc000 | target_offset).to_be_bytes());
+        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&ttl.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&ip.octets());
+    }
+    out
+}
+
 /// Build an error response echoing the question if there is one.
 pub fn build_error(pkt: &[u8], q: Option<&Question>, rcode: u8) -> Option<Vec<u8>> {
     if pkt.len() < 12 {
@@ -122,7 +179,12 @@ pub fn build_error(pkt: &[u8], q: Option<&Question>, rcode: u8) -> Option<Vec<u8
 
 pub struct DnsServer {
     pub domains: Arc<DomainMap>,
-    pub cache_ip: Ipv4Addr,
+    /// IPs handed out for cached names (lancache's LANCACHE_IP).
+    pub answer_ips: Vec<Ipv4Addr>,
+    /// Per-service IPs (lancache's <SERVICE>CACHE_IP).
+    pub service_ips: BTreeMap<String, Vec<Ipv4Addr>>,
+    /// Clients that always get real answers: the cache itself plus PASSTHRU_IPS.
+    pub passthru: Vec<IpAddr>,
     pub upstream: Vec<SocketAddr>,
     pub ttl: u32,
     pub stats: Arc<Stats>,
@@ -135,13 +197,25 @@ enum Decision {
 }
 
 impl DnsServer {
-    fn decide(&self, pkt: &[u8]) -> Decision {
+    fn decide(&self, pkt: &[u8], client: IpAddr) -> Decision {
         match parse_query(pkt) {
             Some(q) => match self.domains.lookup(&q.name) {
+                Some(_) if self.passthru.contains(&client) => Decision::Forward,
                 Some(service) => {
-                    debug!(name = %q.name, service, "dns: pointing at cache");
+                    let ips = self
+                        .service_ips
+                        .get(service)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&self.answer_ips);
+                    debug!(name = %q.name, service, %client, "dns: pointing at cache");
                     self.stats.dns_cached();
-                    Decision::Reply(build_answer(pkt, &q, &[self.cache_ip], self.ttl))
+                    // Rotate multiple IPs between answers (bind's rrset-order cyclic).
+                    let mut ips = ips.clone();
+                    if ips.len() > 1 {
+                        let n = (q.id as usize) % ips.len();
+                        ips.rotate_left(n);
+                    }
+                    Decision::Reply(build_lancache_answer(pkt, &q, service, &ips, self.ttl))
                 }
                 None => Decision::Forward,
             },
@@ -244,8 +318,8 @@ impl DnsServer {
         None
     }
 
-    async fn handle(&self, pkt: &[u8], tcp: bool) -> Option<Vec<u8>> {
-        match self.decide(pkt) {
+    async fn handle(&self, pkt: &[u8], tcp: bool, client: IpAddr) -> Option<Vec<u8>> {
+        match self.decide(pkt, client) {
             Decision::Reply(r) => Some(r),
             Decision::Drop => None,
             Decision::Forward => {
@@ -275,7 +349,7 @@ impl DnsServer {
             let this = self.clone();
             let sock = sock.clone();
             tokio::spawn(async move {
-                if let Some(resp) = this.handle(&pkt, false).await
+                if let Some(resp) = this.handle(&pkt, false, peer.ip()).await
                     && let Err(e) = sock.send_to(&resp, peer).await
                 {
                     debug!(%peer, "dns udp send error: {e}");
@@ -304,7 +378,7 @@ impl DnsServer {
                     })
                     .await;
                     let Ok(Ok(pkt)) = req else { break };
-                    let Some(resp) = this.handle(&pkt, true).await else {
+                    let Some(resp) = this.handle(&pkt, true, peer.ip()).await else {
                         break;
                     };
                     let mut out = (resp.len() as u16).to_be_bytes().to_vec();
@@ -378,6 +452,23 @@ pub mod tests {
         let r = build_answer(&p, &q, &[Ipv4Addr::new(10, 0, 0, 2)], 60);
         assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0);
         assert_eq!(r[3] & 0x0f, 0);
+    }
+
+    #[test]
+    fn lancache_style_cname_answer() {
+        let p = query(7, "lancache.steamcontent.com", 1);
+        let q = parse_query(&p).unwrap();
+        let ips = [Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 3)];
+        let r = build_lancache_answer(&p, &q, "steam", &ips, 600);
+        assert_eq!(u16::from_be_bytes([r[6], r[7]]), 3, "CNAME + 2 A records");
+        let target = b"\x05steam\x05cache\x08lancache\x03net\x00";
+        assert!(r.windows(target.len()).any(|w| w == target));
+        assert_eq!(&r[r.len() - 4..], &[10, 0, 0, 3]);
+        // AAAA: only the CNAME.
+        let p = query(8, "lancache.steamcontent.com", 28);
+        let q = parse_query(&p).unwrap();
+        let r = build_lancache_answer(&p, &q, "steam", &ips, 600);
+        assert_eq!(u16::from_be_bytes([r[6], r[7]]), 1);
     }
 
     #[test]

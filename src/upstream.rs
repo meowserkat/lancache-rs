@@ -16,6 +16,8 @@ pub struct Upstream {
     overrides: Arc<HashMap<String, IpAddr>>,
     /// Addresses that are the cache itself; resolving to one of these would loop.
     own_ips: Arc<Vec<IpAddr>>,
+    /// Rotates the order of returned addresses so retries reach other servers.
+    turn: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Upstream {
@@ -28,11 +30,13 @@ impl Upstream {
             ResolverConfig::from_name_servers(ns),
             TokioRuntimeProvider::default(),
         );
-        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4thenIpv6;
+        // lancache: `resolver UPSTREAM_DNS ipv6=off`.
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4Only;
         Ok(Self {
             resolver: Arc::new(builder.build()?),
             overrides: Arc::new(HashMap::new()),
             own_ips: Arc::new(own_ips),
+            turn: Arc::default(),
         })
     }
 
@@ -73,7 +77,11 @@ impl reqwest::dns::Resolve for Upstream {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let this = self.clone();
         Box::pin(async move {
-            let ips = this.lookup(name.as_str()).await?;
+            let mut ips = this.lookup(name.as_str()).await?;
+            if ips.len() > 1 {
+                let n = this.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % ips.len();
+                ips.rotate_left(n);
+            }
             let addrs: reqwest::dns::Addrs =
                 Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)

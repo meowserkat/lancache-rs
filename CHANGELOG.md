@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.9] - 2026-12-21
+
+Full pass to behave like lancache.net (monolithic + lancache-dns). See
+[docs/lancache-compatibility.md](docs/lancache-compatibility.md).
+
+### Changed
+- DNS answers now have lancache-dns's shape: a CNAME to `<service>.cache.lancache.net` plus
+  A records (TTL 600). Lookups from the cache's own IP are passed through, as with
+  lancache-dns.
+- `cache_ip` (and any other answer IP) must be a private address, as lancache-dns requires.
+- ETag is hidden from clients (lancache's Battle.net fix).
+- CDN redirects are followed by the cache and the result cached under the original URL.
+- Downloads continue when a client disconnects, and a slice another request has been
+  fetching for 2 minutes may be fetched again (nginx's lock age).
+- CDN errors and 404s are retried on another CDN server, up to 3 tries.
+- CDN lookups are IPv4 only; default `upstream_dns` is now 8.8.8.8 and 8.8.4.4.
+- The cache size limit is checked every minute.
+
+### Added
+- `dns.answer_ips` (LANCACHE_IP), `[dns.service_ips]` (<SERVICE>CACHE_IP) and
+  `dns.passthru_ips` (PASSTHRU_IPS).
+- `cache_min_free_gb` (MIN_FREE_DISK, default 10).
+- lancache-format `access.log` (default `<cache_dir>/logs/access.log`).
+- lancache's never-cache rules: League of Legends release listings, Guild Wars 2
+  `/latest64`, WSUS certificate files, `?nocache=1`.
+- `/lancache-whoami`, `X-Real-IP`/`X-Forwarded-For` to the CDN, `X-Upstream-Cache-Status`.
+
 ## [0.0.8] - 2026-12-21
 
 ### Fixed

@@ -1,5 +1,6 @@
 //! Configuration file (TOML).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +31,14 @@ pub struct Config {
     /// when the cache grows past this.
     #[serde(default = "default_cache_max_size_gb")]
     pub cache_max_size_gb: u64,
+    /// Free disk space to keep at all times, in GB (lancache's MIN_FREE_DISK). Least recently
+    /// used downloads are removed when free space drops below this.
+    #[serde(default = "default_cache_min_free_gb")]
+    pub cache_min_free_gb: u64,
+    /// lancache-style access log (`cachelog` format). Defaults to `<cache_dir>/logs/access.log`.
+    /// Set to "" to turn it off.
+    #[serde(default)]
+    pub access_log: Option<PathBuf>,
     #[serde(default)]
     pub dns: DnsConfig,
     #[serde(default)]
@@ -47,8 +56,16 @@ pub struct Config {
 pub struct DnsConfig {
     pub enabled: bool,
     pub port: u16,
-    /// TTL in seconds for answers that point at the cache.
+    /// TTL in seconds of the A records that point at the cache (lancache-dns uses 600).
     pub ttl: u32,
+    /// IPs given out for cached hostnames (lancache's LANCACHE_IP). Several IPs can speed up
+    /// Steam. Defaults to `cache_ip`.
+    pub answer_ips: Vec<Ipv4Addr>,
+    /// Per-service IPs (lancache's <SERVICE>CACHE_IP), for example `steam = ["10.0.0.5"]`.
+    pub service_ips: BTreeMap<String, Vec<Ipv4Addr>>,
+    /// Clients whose lookups are never pointed at the cache (lancache's PASSTHRU_IPS).
+    /// The cache's own IPs are always passed through, as in lancache-dns.
+    pub passthru_ips: Vec<IpAddr>,
 }
 
 impl Default for DnsConfig {
@@ -56,7 +73,10 @@ impl Default for DnsConfig {
         Self {
             enabled: true,
             port: 53,
-            ttl: 60,
+            ttl: 600,
+            answer_ips: Vec::new(),
+            service_ips: BTreeMap::new(),
+            passthru_ips: Vec::new(),
         }
     }
 }
@@ -144,11 +164,16 @@ impl Default for StatsConfig {
     }
 }
 
+/// Same default as lancache (Google DNS).
 fn default_upstream_dns() -> Vec<IpAddr> {
     vec![
-        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)),
     ]
+}
+
+fn default_cache_min_free_gb() -> u64 {
+    10
 }
 
 fn default_cache_dir() -> PathBuf {
@@ -194,6 +219,19 @@ impl Config {
                 self.cache_ip
             );
         }
+        // Steam, Origin and Riot only use a cache on a private address, so lancache-dns
+        // refuses anything else; so do we.
+        for ip in std::iter::once(&self.cache_ip)
+            .chain(&self.dns.answer_ips)
+            .chain(self.dns.service_ips.values().flatten())
+        {
+            if !ip.is_private() {
+                bail!(
+                    "{ip} is not a private (RFC 1918) address. Steam, Origin and Riot only use a \
+                     cache on 10.x.x.x, 172.16-31.x.x or 192.168.x.x addresses"
+                );
+            }
+        }
         if self.upstream_dns.is_empty() {
             bail!("upstream_dns needs at least one DNS server");
         }
@@ -210,6 +248,26 @@ impl Config {
                 .context("stats.listen must look like 127.0.0.1:9581")?;
         }
         Ok(())
+    }
+
+    /// IPs handed out for a cached hostname of `service`.
+    pub fn answer_ips(&self, service: &str) -> Vec<Ipv4Addr> {
+        if let Some(ips) = self.dns.service_ips.get(service).filter(|v| !v.is_empty()) {
+            return ips.clone();
+        }
+        if !self.dns.answer_ips.is_empty() {
+            return self.dns.answer_ips.clone();
+        }
+        vec![self.cache_ip]
+    }
+
+    /// Path of the lancache-format access log, if enabled.
+    pub fn access_log_path(&self) -> Option<PathBuf> {
+        match &self.access_log {
+            Some(p) if p.as_os_str().is_empty() => None,
+            Some(p) => Some(p.clone()),
+            None => Some(self.cache_dir.join("logs").join("access.log")),
+        }
     }
 
     pub fn listen_ip(&self) -> IpAddr {
@@ -246,18 +304,31 @@ cache_ip = "192.168.1.10"
 # Address to listen on. Defaults to cache_ip. Use "0.0.0.0" to listen everywhere.
 # listen_ip = "192.168.1.10"
 
-# Real DNS servers, used for everything that is not cached.
-upstream_dns = ["1.1.1.1", "8.8.8.8"]
+# Real DNS servers, used for everything that is not cached (lancache's UPSTREAM_DNS).
+# Never point this at lancache itself.
+upstream_dns = ["8.8.8.8", "8.8.4.4"]
 
 # Where downloads are stored, and how much disk space they may use (GB).
 # cache_dir = "/var/cache/lancache"          # Linux default
 # cache_dir = "C:\\ProgramData\\lancache\\cache"  # Windows default
 cache_max_size_gb = 1000
+cache_min_free_gb = 10
+
+# lancache-format access log (default: <cache_dir>/logs/access.log, "" turns it off).
+# access_log = "/var/log/lancache/access.log"
 
 [dns]
 enabled = true
 port = 53
-ttl = 60
+ttl = 600
+# IPs given out for cached hostnames (lancache's LANCACHE_IP). Defaults to cache_ip.
+# answer_ips = ["192.168.1.10", "192.168.1.11"]
+# Clients that should never be sent to the cache (lancache's PASSTHRU_IPS).
+# passthru_ips = ["192.168.1.20"]
+
+# Per-service IPs (lancache's STEAMCACHE_IP and friends).
+# [dns.service_ips]
+# steam = ["192.168.1.12"]
 
 [http]
 enabled = true
@@ -303,6 +374,10 @@ mod tests {
     #[test]
     fn rejects_bad_values() {
         assert!(Config::from_toml("cache_ip = \"127.0.0.1\"").is_err());
+        assert!(
+            Config::from_toml("cache_ip = \"8.8.4.4\"").is_err(),
+            "public IPs are refused"
+        );
         assert!(
             Config::from_toml("cache_ip = \"10.0.0.2\"\nupstream_dns = [\"10.0.0.2\"]").is_err()
         );

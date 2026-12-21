@@ -65,9 +65,21 @@ impl App {
             let addr = SocketAddr::new(ip, cfg.dns.port);
             let udp = bind_udp(addr, "DNS (udp)").await?;
             let tcp = bind_tcp(addr, "DNS (tcp)").await?;
+            let mut passthru: Vec<IpAddr> = vec![IpAddr::V4(cfg.cache_ip)];
+            passthru.extend(cfg.answer_ips("").into_iter().map(IpAddr::V4));
+            passthru.extend(
+                cfg.dns
+                    .service_ips
+                    .values()
+                    .flatten()
+                    .map(|ip| IpAddr::V4(*ip)),
+            );
+            passthru.extend(cfg.dns.passthru_ips.iter().copied());
             let server = Arc::new(DnsServer {
                 domains: self.domains.clone(),
-                cache_ip: cfg.cache_ip,
+                answer_ips: cfg.answer_ips(""),
+                service_ips: cfg.dns.service_ips.clone(),
+                passthru,
                 upstream: cfg
                     .upstream_dns
                     .iter()
@@ -113,14 +125,16 @@ impl App {
             let cache = self.cache.clone();
             let stats = self.stats.clone();
             let max = cfg.cache_max_size_gb.saturating_mul(1_000_000_000);
+            let min_free = cfg.cache_min_free_gb.saturating_mul(1_000_000_000);
             tasks.spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(600));
+                // Check every minute so a filling disk is caught quickly.
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
                 loop {
                     tick.tick().await;
-                    let (size, removed) = cache.evict(max).await;
+                    let (size, removed) = cache.evict(max, min_free).await;
                     stats.set_cache_size(size);
                     if removed > 0 {
-                        info!(removed, size = %human_bytes(size), "cache over its size limit; removed least recently used downloads");
+                        info!(removed, size = %human_bytes(size), "cache over its size limit or disk nearly full; removed least recently used downloads");
                     }
                 }
             });

@@ -50,6 +50,9 @@ const HOP_BY_HOP: [&str; 9] = [
 ];
 
 pub struct Proxy {
+    access_log: Option<AccessLog>,
+    /// Same as `client` but never reuses connections, so retries reach another CDN server.
+    retry_client: reqwest::Client,
     cfg: Config,
     domains: Arc<DomainMap>,
     cache: Arc<Cache>,
@@ -129,6 +132,86 @@ pub fn request_host<B>(req: &Request<B>) -> Option<String> {
     (!host.is_empty()).then_some(host)
 }
 
+/// Requests lancache never caches: Steam's /server-status, the League of Legends updater's
+/// release listings and version files, the Guild Wars 2 manifest, Windows' certificate trust
+/// lists, and anything with `?nocache=1`.
+pub fn bypass_cache(path: &str, query: Option<&str>) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let lol = path.len() > 1
+        && (path[1..].contains("releaselisting_")
+            || (path.len() >= 9 && path.ends_with("version")));
+    let wsus = [
+        "authrootstl.cab",
+        "pinrulesstl.cab",
+        "disallowedcertstl.cab",
+    ]
+    .iter()
+    .any(|f| lower.ends_with(f));
+    let nocache = query.is_some_and(|q| {
+        q.split('&').any(|kv| {
+            let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+            k == "nocache" && !v.is_empty() && v != "0"
+        })
+    });
+    path == "/server-status" || path.starts_with("/latest64") || lol || wsus || nocache
+}
+
+/// nginx's `$time_local` format (in UTC): `21/Dec/2026:11:43:30 +0000`.
+pub fn nginx_time(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{d:02}/{}/{y}:{:02}:{:02}:{:02} +0000",
+        MONTHS[(m - 1) as usize],
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Appends lines to lancache's access.log.
+pub struct AccessLog {
+    file: std::sync::Mutex<std::fs::File>,
+}
+
+impl AccessLog {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        Ok(Self {
+            file: std::sync::Mutex::new(file),
+        })
+    }
+
+    fn write(&self, line: &str) {
+        use std::io::Write;
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
 /// An error and all its causes, so the log says *why* a request failed
 /// (for example "dns error: no address found" instead of "error sending request").
 pub fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
@@ -166,13 +249,38 @@ fn full(status: StatusCode, msg: impl Into<Bytes>) -> Response<Body> {
     r
 }
 
+/// This machine's hostname, used like nginx's `$hostname` in lancache's loop detection.
+pub fn processed_by() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = std::env::var("COMPUTERNAME")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "lancache-rs".to_string());
+        name.chars().filter(|c| c.is_ascii_graphic()).collect()
+    })
+}
+
+const CLACKS: &str = "GNU Terry Pratchett, GNU Zoey -Crabbey- Lough";
+
 fn add_our_headers(h: &mut HeaderMap, status: &'static str) {
-    h.insert(PROCESSED_BY, HeaderValue::from_static(SERVER_NAME));
+    if let Ok(v) = HeaderValue::from_str(processed_by()) {
+        h.insert(PROCESSED_BY, v);
+    }
     h.insert(CACHE_STATUS, HeaderValue::from_static(status));
+    h.insert(header::SERVER, HeaderValue::from_static(SERVER_NAME));
+    // lancache's debug header, read by lancache tools.
+    h.insert("x-upstream-cache-status", HeaderValue::from_static(status));
+    h.insert("x-clacks-overhead", HeaderValue::from_static(CLACKS));
+    // lancache hides ETag from clients ("Battle.net fix").
+    h.remove(header::ETAG);
 }
 
 /// Headers sent to the CDN: the client's, minus hop-by-hop and the ones we control.
-fn upstream_headers(client: &HeaderMap, cached: bool) -> HeaderMap {
+fn upstream_headers(client: &HeaderMap, cached: bool, peer: std::net::IpAddr) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in client {
         let n = name.as_str();
@@ -187,9 +295,26 @@ fn upstream_headers(client: &HeaderMap, cached: bool) -> HeaderMap {
         {
             continue;
         }
+        if name == "x-forwarded-for" || name == "x-real-ip" {
+            continue;
+        }
         out.append(name.clone(), value.clone());
     }
-    out.insert(PROCESSED_BY, HeaderValue::from_static(SERVER_NAME));
+    // As lancache: mark the request for loop detection and say who the client is.
+    if let Ok(v) = HeaderValue::from_str(processed_by()) {
+        out.insert(PROCESSED_BY, v);
+    }
+    let xff = match client.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        Some(prev) => format!("{prev}, {peer}"),
+        None => peer.to_string(),
+    };
+    if let Ok(v) = HeaderValue::from_str(&xff) {
+        out.insert("x-forwarded-for", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&peer.to_string()) {
+        out.insert("x-real-ip", v);
+    }
+    out.insert("x-clacks-overhead", HeaderValue::from_static(CLACKS));
     out
 }
 
@@ -225,7 +350,11 @@ enum FirstFetch {
     /// Object metadata is known; `Some` holds slice 0 if it was just downloaded.
     Meta(Meta, Option<Bytes>),
     /// The CDN ignored our Range request and is sending the whole file.
-    Whole(Meta, reqwest::Response, tokio::sync::OwnedMutexGuard<()>),
+    Whole(
+        Meta,
+        reqwest::Response,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ),
     /// Not cacheable (error status, unknown length): pass this response through.
     Pass(reqwest::Response),
 }
@@ -238,16 +367,45 @@ impl Proxy {
         upstream: Upstream,
         stats: Arc<Stats>,
     ) -> Result<Self> {
+        let builder = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(60))
+                .dns_resolver(Arc::new(upstream.clone()))
+        };
+        let retry_client = builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .context("building HTTP client")?;
         let client = reqwest::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+            // lancache follows CDN redirects itself and caches the final content under the
+            // original URL (its internal "upstream_redirect" proxy).
+            .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(32)
             .dns_resolver(Arc::new(upstream))
             .build()
             .context("building HTTP client")?;
+        let access_log = match cfg.access_log_path() {
+            Some(p) => match AccessLog::open(&p) {
+                Ok(l) => {
+                    info!(path = %p.display(), "writing lancache-format access log");
+                    Some(l)
+                }
+                Err(e) => {
+                    warn!(path = %p.display(), "cannot open access log: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
         Ok(Self {
+            access_log,
+            retry_client,
             cfg,
             domains,
             cache,
@@ -267,9 +425,10 @@ impl Proxy {
                 }
             };
             let _ = stream.set_nodelay(true);
+            let local = stream.local_addr().unwrap_or(peer);
             let this = self.clone();
             tokio::spawn(async move {
-                let svc = service_fn(move |req| this.clone().handle(req, peer));
+                let svc = service_fn(move |req| this.clone().handle(req, peer, local));
                 if let Err(e) = hyper::server::conn::http1::Builder::new()
                     .keep_alive(true)
                     .serve_connection(TokioIo::new(stream), svc)
@@ -285,13 +444,20 @@ impl Proxy {
         self: Arc<Self>,
         req: Request<Incoming>,
         peer: SocketAddr,
+        local: SocketAddr,
     ) -> Result<Response<Body>, Infallible> {
         self.stats.http_request();
+        let started = std::time::Instant::now();
         let method = req.method().clone();
         let uri = req.uri().clone();
+        let version = req.version();
         let host = request_host(&req).unwrap_or_default();
         let range = header_str(req.headers(), header::RANGE).unwrap_or_default();
-        let resp = match self.route(req).await {
+        let referer = header_str(req.headers(), header::REFERER).unwrap_or_default();
+        let ua = header_str(req.headers(), header::USER_AGENT).unwrap_or_default();
+        let xff = header_str(req.headers(), "x-forwarded-for".parse().unwrap()).unwrap_or_default();
+        let identifier = self.identifier(req.headers(), &host);
+        let resp = match self.route(req, peer, local).await {
             Ok(r) => r,
             Err(e) => {
                 warn!(%peer, %method, %host, %uri, "request failed: {e:#}");
@@ -302,15 +468,53 @@ impl Proxy {
             .headers()
             .get(CACHE_STATUS)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("-");
+            .filter(|s| *s != "HEARTBEAT")
+            .unwrap_or("-")
+            .to_string();
+        let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let bytes = resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| {
+                use hyper::body::Body as _;
+                resp.body().size_hint().exact().map(|n| n.to_string())
+            })
+            .unwrap_or_else(|| "0".to_string());
         info!(
             target: "lancache::access",
-            "{} {method} http://{host}{} {} {cache} range={range:?}",
+            "[{identifier}] {} {method} http://{host}{path_q} {} {cache} {bytes}B range={range:?} {}ms",
             peer.ip(),
-            uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"),
             resp.status().as_u16(),
+            started.elapsed().as_millis()
         );
+        if let Some(log) = &self.access_log {
+            // lancache's "cachelog" format, so log tools made for lancache can read it.
+            let line = format!(
+                "[{identifier}] {} / {} - - [{}] \"{method} {path_q} {version:?}\" {} {bytes} \"{}\" \"{}\" \"{cache}\" \"{host}\" \"{range}\"\n",
+                peer.ip(),
+                if xff.is_empty() { "-" } else { &xff },
+                nginx_time(std::time::SystemTime::now()),
+                resp.status().as_u16(),
+                if referer.is_empty() { "-" } else { &referer },
+                if ua.is_empty() { "-" } else { &ua },
+            );
+            log.write(&line);
+        }
         Ok(resp)
+    }
+
+    /// lancache's `$cacheidentifier`: "steam" for Steam clients, the cache-domains service for
+    /// known CDN hostnames, otherwise the hostname itself.
+    fn identifier(&self, headers: &HeaderMap, host: &str) -> String {
+        if is_steam_client(headers) {
+            "steam".to_string()
+        } else if let Some(s) = self.domains.lookup(host) {
+            s.to_string()
+        } else {
+            host.to_string()
+        }
     }
 
     fn is_self(&self, host: &str) -> bool {
@@ -322,7 +526,12 @@ impl Proxy {
             || ip.is_loopback()
     }
 
-    async fn route(&self, req: Request<Incoming>) -> Result<Response<Body>> {
+    async fn route(
+        &self,
+        req: Request<Incoming>,
+        peer: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<Response<Body>> {
         let Some(host) = request_host(&req) else {
             return Ok(full(StatusCode::BAD_REQUEST, "missing Host header\n"));
         };
@@ -332,6 +541,8 @@ impl Proxy {
         if path == "/lancache-heartbeat" {
             let mut r = full(StatusCode::NO_CONTENT, "");
             add_our_headers(r.headers_mut(), "HEARTBEAT");
+            r.headers_mut().remove(CACHE_STATUS);
+            r.headers_mut().remove("x-upstream-cache-status");
             r.headers_mut().insert(
                 "access-control-expose-headers",
                 HeaderValue::from_static("*"),
@@ -340,28 +551,43 @@ impl Proxy {
                 .insert("access-control-allow-origin", HeaderValue::from_static("*"));
             return Ok(r);
         }
+        if path == "/lancache-whoami" {
+            let mut text =
+                format!("remote_addr: {peer}\nserver: {local} ({host})\nscheme: http\n\n");
+            text.push_str(&format!(
+                "{} {} {:?}\r\n",
+                req.method(),
+                req.uri(),
+                req.version()
+            ));
+            for (k, v) in req.headers() {
+                text.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap_or("")));
+            }
+            let mut r = full(StatusCode::OK, text);
+            if let Ok(v) = HeaderValue::from_str(processed_by()) {
+                r.headers_mut().insert(PROCESSED_BY, v);
+            }
+            return Ok(r);
+        }
         if self.is_self(&host) {
             return Ok(full(
                 StatusCode::NOT_FOUND,
                 "this is a lancache-rs server\n",
             ));
         }
-        // A request that already went through this cache would loop forever.
-        if req.headers().contains_key(PROCESSED_BY) {
+        // lancache's loop detection: a request this machine already sent upstream came back.
+        if req
+            .headers()
+            .get(PROCESSED_BY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == processed_by())
+        {
             return Ok(full(
                 StatusCode::LOOP_DETECTED,
                 "request looped back to lancache; check upstream_dns\n",
             ));
         }
-        // Like lancache: Steam is recognized by user agent, known CDNs by hostname, and any
-        // other host our DNS sent here is cached under its own name.
-        let service = if is_steam_client(req.headers()) {
-            "steam".to_string()
-        } else if let Some(s) = self.domains.lookup(&host) {
-            s.to_string()
-        } else {
-            host.clone()
-        };
+        let service = self.identifier(req.headers(), &host);
 
         let path_q = req
             .uri()
@@ -379,24 +605,25 @@ impl Proxy {
             Method::GET | Method::HEAD => parse_range(range.as_deref()),
             _ => None,
         };
-        let range = if path == "/server-status" {
+        // lancache's special cases that are never cached.
+        let range = if bypass_cache(&path, req.uri().query()) {
             None
         } else {
             range
         };
         let Some(range) = range else {
-            return self.passthrough(req, &url).await;
+            return self.passthrough(req, &url, peer).await;
         };
         let job = Job {
             key: Cache::key(&service, &path),
             service,
             url,
-            headers: upstream_headers(req.headers(), true),
+            headers: upstream_headers(req.headers(), true, peer.ip()),
         };
         if *req.method() == Method::HEAD {
             return match self.cache.read_meta(&job.key).await {
                 Some(meta) => Ok(self.respond(job, meta, None, range, true).await),
-                None => self.passthrough(req, &job.url).await,
+                None => self.passthrough(req, &job.url, peer).await,
             };
         }
         match self.first_fetch(&job).await? {
@@ -408,7 +635,12 @@ impl Proxy {
         }
     }
 
-    async fn passthrough(&self, req: Request<Incoming>, url: &str) -> Result<Response<Body>> {
+    async fn passthrough(
+        &self,
+        req: Request<Incoming>,
+        url: &str,
+        peer: SocketAddr,
+    ) -> Result<Response<Body>> {
         self.stats.passthrough();
         let (parts, body) = req.into_parts();
         let body = Limited::new(body, MAX_REQUEST_BODY)
@@ -419,7 +651,7 @@ impl Proxy {
         let resp = self
             .client
             .request(parts.method, url)
-            .headers(upstream_headers(&parts.headers, false))
+            .headers(upstream_headers(&parts.headers, false, peer.ip()))
             .body(body)
             .send()
             .await
@@ -428,31 +660,7 @@ impl Proxy {
     }
 
     async fn get_range(&self, job: &Job, start: u64, end: u64) -> Result<reqwest::Response> {
-        let mut last_err = None;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            match self
-                .client
-                .get(&job.url)
-                .headers(job.headers.clone())
-                .header(header::RANGE, format!("bytes={start}-{end}"))
-                .send()
-                .await
-            {
-                Ok(r) => return Ok(r),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(anyhow!(
-            "fetching {}: {}",
-            job.url,
-            last_err
-                .as_ref()
-                .map(|e| error_chain(e))
-                .unwrap_or_default()
-        ))
+        fetch_range(&self.client, &self.retry_client, job, start, end).await
     }
 
     fn meta_from(&self, job: &Job, total: u64, h: &HeaderMap) -> Meta {
@@ -473,7 +681,7 @@ impl Proxy {
         if let Some(meta) = self.cache.read_meta(&job.key).await {
             return Ok(FirstFetch::Meta(meta, None));
         }
-        let guard = self.cache.lock(&job.key, META_LOCK).await;
+        let guard = lock_with_age(&self.cache, &job.key, META_LOCK).await;
         if let Some(meta) = self.cache.read_meta(&job.key).await {
             return Ok(FirstFetch::Meta(meta, None));
         }
@@ -606,6 +814,7 @@ impl Proxy {
         let fetcher = SliceFetcher {
             cache: self.cache.clone(),
             client: self.client.clone(),
+            retry_client: self.retry_client.clone(),
             stats: self.stats.clone(),
             job: Arc::new(job),
             meta: Arc::new(meta),
@@ -614,8 +823,14 @@ impl Proxy {
         let body = stream::iter(start / s..=end / s)
             .map(move |idx| {
                 let f = fetcher.clone();
+                // Like lancache's proxy_ignore_client_abort: the slice download runs on its
+                // own, so it still completes and is stored if the client goes away.
+                let task = tokio::spawn(async move { f.get(idx).await });
                 async move {
-                    let data = f.get(idx).await.map_err(io::Error::other)?;
+                    let data = task
+                        .await
+                        .map_err(io::Error::other)?
+                        .map_err(io::Error::other)?;
                     let slice_start = idx * s;
                     let from = start.max(slice_start) - slice_start;
                     let to = (end + 1).min(slice_start + data.len() as u64) - slice_start;
@@ -628,117 +843,132 @@ impl Proxy {
             .unwrap()
     }
 
-    /// The CDN sent the whole file: pass it to the client while storing it as slices.
+    /// The CDN sent the whole file: pass it to the client while storing it as slices. The
+    /// download runs in its own task, so it finishes and is stored even if the client leaves
+    /// (lancache's proxy_ignore_client_abort).
     fn respond_whole(
         &self,
         job: Job,
         meta: Meta,
         resp: reqwest::Response,
-        guard: tokio::sync::OwnedMutexGuard<()>,
+        guard: Option<tokio::sync::OwnedMutexGuard<()>>,
         range: ReqRange,
     ) -> Response<Body> {
         let (builder, start, end) = match Self::response_head(&meta, range, "MISS") {
             Ok(v) => v,
             Err(r) => return r,
         };
-        if meta.total_len == 0 {
-            let cache = self.cache.clone();
-            tokio::spawn(async move {
-                let _ = cache.write_meta(&job.key, &meta).await;
-                drop(guard);
-            });
-            return builder
-                .body(
-                    Full::new(Bytes::new())
-                        .map_err(|e| match e {})
-                        .boxed_unsync(),
-                )
-                .unwrap();
-        }
-        struct State {
-            upstream: futures_util::stream::BoxStream<'static, reqwest::Result<Bytes>>,
-            buf: BytesMut,
-            idx: u64,
-            pos: u64,
-            cache: Arc<Cache>,
-            stats: Arc<Stats>,
-            job: Job,
-            meta: Meta,
-            _guard: tokio::sync::OwnedMutexGuard<()>,
-            done: bool,
-        }
-        let state = State {
-            upstream: resp.bytes_stream().boxed(),
-            buf: BytesMut::new(),
-            idx: 0,
-            pos: 0,
-            cache: self.cache.clone(),
-            stats: self.stats.clone(),
-            job,
-            meta,
-            _guard: guard,
-            done: false,
-        };
-        let s = state.meta.slice_size;
-        let body = stream::unfold(state, move |mut st| async move {
-            if st.done {
-                return None;
-            }
-            let chunk = match st.upstream.next().await {
-                Some(Ok(c)) => c,
-                Some(Err(e)) => {
-                    st.done = true;
-                    return Some((Err(io::Error::other(e)), st));
-                }
-                None => {
-                    st.done = true;
-                    return Some((Err(io::Error::other("download ended early")), st));
-                }
-            };
-            let chunk_start = st.pos;
-            st.pos += chunk.len() as u64;
-            st.stats.miss(&st.job.service, chunk.len() as u64);
-            st.stats.add_cache_size(chunk.len() as u64);
-            st.buf.extend_from_slice(&chunk);
-            while st.buf.len() as u64 >= s {
-                let slice = st.buf.split_to(s as usize);
-                if let Err(e) = st.cache.write_slice(&st.job.key, st.idx, &slice).await {
-                    st.done = true;
-                    return Some((Err(e), st));
-                }
-                st.idx += 1;
-            }
-            if st.pos >= st.meta.total_len {
-                // Finish now: the client may stop reading once it has every byte.
-                st.done = true;
-                let res = async {
-                    if st.pos != st.meta.total_len {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(32);
+        let cache = self.cache.clone();
+        let stats = self.stats.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let s = meta.slice_size;
+            let mut upstream = resp.bytes_stream();
+            let mut buf = BytesMut::new();
+            let (mut idx, mut pos) = (0u64, 0u64);
+            let mut client_gone = false;
+            let result: io::Result<()> = async {
+                while let Some(chunk) = upstream.next().await {
+                    let chunk = chunk.map_err(io::Error::other)?;
+                    let chunk_start = pos;
+                    pos += chunk.len() as u64;
+                    if pos > meta.total_len {
                         return Err(io::Error::other("download longer than announced"));
                     }
-                    if !st.buf.is_empty() {
-                        st.cache.write_slice(&st.job.key, st.idx, &st.buf).await?;
+                    stats.miss(&job.service, chunk.len() as u64);
+                    stats.add_cache_size(chunk.len() as u64);
+                    buf.extend_from_slice(&chunk);
+                    while buf.len() as u64 >= s {
+                        let slice = buf.split_to(s as usize);
+                        cache.write_slice(&job.key, idx, &slice).await?;
+                        idx += 1;
                     }
-                    st.cache.write_meta(&st.job.key, &st.meta).await
+                    let from = start.max(chunk_start);
+                    let to = (end + 1).min(pos);
+                    if from < to && !client_gone {
+                        let part =
+                            chunk.slice((from - chunk_start) as usize..(to - chunk_start) as usize);
+                        client_gone = tx.send(Ok(part)).await.is_err();
+                    }
                 }
-                .await;
-                if let Err(e) = res {
-                    return Some((Err(e), st));
+                if pos != meta.total_len {
+                    return Err(io::Error::other("download ended early"));
                 }
+                if !buf.is_empty() {
+                    cache.write_slice(&job.key, idx, &buf).await?;
+                }
+                cache.write_meta(&job.key, &meta).await
             }
-            // Forward only the part of this chunk the client asked for.
-            let from = start.max(chunk_start);
-            let to = (end + 1).min(st.pos);
-            let out = if from < to {
-                chunk.slice((from - chunk_start) as usize..(to - chunk_start) as usize)
-            } else {
-                Bytes::new()
-            };
-            Some((Ok(Frame::data(out)), st))
+            .await;
+            if let Err(e) = result {
+                warn!(url = %job.url, "download failed: {e}");
+                let _ = tx.send(Err(e)).await;
+            }
         });
+        let body = stream::poll_fn(move |cx| rx.poll_recv(cx)).map_ok(Frame::data);
         builder
             .body(BodyExt::boxed_unsync(StreamBody::new(body)))
             .unwrap()
     }
+}
+
+/// lancache's `proxy_cache_lock_age 2m`: if another request has been fetching for this long,
+/// stop waiting and fetch too.
+const LOCK_AGE: Duration = Duration::from_secs(120);
+
+async fn lock_with_age(
+    cache: &Cache,
+    key: &str,
+    idx: u64,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match tokio::time::timeout(LOCK_AGE, cache.lock(key, idx)).await {
+        Ok(g) => Some(g),
+        Err(_) => {
+            warn!(
+                key,
+                idx, "waited 2 minutes for another download of this slice; fetching it too"
+            );
+            None
+        }
+    }
+}
+
+/// Fetch a byte range from the CDN. Like lancache's `proxy_next_upstream error timeout
+/// http_404`, a connection error or a 404 is retried on a fresh connection (the resolver
+/// hands out the CDN's addresses in rotation, so the retry goes to another server).
+async fn fetch_range(
+    client: &reqwest::Client,
+    retry_client: &reqwest::Client,
+    job: &Job,
+    start: u64,
+    end: u64,
+) -> Result<reqwest::Response> {
+    let mut last = String::new();
+    for attempt in 0..3 {
+        let c = if attempt == 0 { client } else { retry_client };
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match c
+            .get(&job.url)
+            .headers(job.headers.clone())
+            .header(header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .await
+        {
+            Ok(r) if r.status() == StatusCode::NOT_FOUND && attempt < 2 => {
+                last = "404 Not Found".into();
+                debug!(url = %job.url, "CDN answered 404; trying another server");
+            }
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                last = error_chain(&e);
+                warn!(url = %job.url, attempt, "CDN request failed: {last}");
+            }
+        }
+    }
+    Err(anyhow!("fetching {}: {last}", job.url))
 }
 
 /// Gets one slice of an object: from disk, or from the CDN (once, even with many clients).
@@ -746,6 +976,7 @@ impl Proxy {
 struct SliceFetcher {
     cache: Arc<Cache>,
     client: reqwest::Client,
+    retry_client: reqwest::Client,
     stats: Arc<Stats>,
     job: Arc<Job>,
     meta: Arc<Meta>,
@@ -767,33 +998,13 @@ impl SliceFetcher {
             self.stats.hit(svc, len);
             return Ok(d);
         }
-        let _g = self.cache.lock(&self.job.key, idx).await;
+        let _g = lock_with_age(&self.cache, &self.job.key, idx).await;
         if let Some(d) = self.cache.read_slice(&self.job.key, idx, len).await {
             // Another client fetched it while we waited.
             self.stats.hit(svc, len);
             return Ok(d);
         }
-        let mut resp = None;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            match self
-                .client
-                .get(&self.job.url)
-                .headers(self.job.headers.clone())
-                .header(header::RANGE, format!("bytes={a}-{}", b - 1))
-                .send()
-                .await
-            {
-                Ok(r) => {
-                    resp = Some(r);
-                    break;
-                }
-                Err(e) => warn!(url = %self.job.url, "slice fetch failed: {}", error_chain(&e)),
-            }
-        }
-        let resp = resp.ok_or_else(|| anyhow!("could not fetch {}", self.job.url))?;
+        let resp = fetch_range(&self.client, &self.retry_client, &self.job, a, b - 1).await?;
         if resp.status() != StatusCode::PARTIAL_CONTENT {
             bail!(
                 "{} answered {} to a range request",
@@ -852,6 +1063,33 @@ mod tests {
     }
 
     #[test]
+    fn lancache_bypass_rules() {
+        assert!(bypass_cache("/server-status", None));
+        assert!(bypass_cache("/latest64/manifest", None));
+        assert!(bypass_cache("/releases/live/releaselisting_EUW", None));
+        assert!(bypass_cache("/channels/public/x.version", None));
+        assert!(bypass_cache(
+            "/msdownload/update/v3/static/trustedr/en/authrootstl.cab",
+            None
+        ));
+        assert!(bypass_cache("/x/PinRulesSTL.cab", None));
+        assert!(bypass_cache("/depot/1/chunk/a", Some("nocache=1")));
+        assert!(!bypass_cache("/depot/1/chunk/a", Some("nocache=0")));
+        assert!(!bypass_cache("/depot/1/chunk/a", None));
+        assert!(!bypass_cache("/version", None));
+    }
+
+    #[test]
+    fn nginx_time_format() {
+        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_798_285_410);
+        assert_eq!(nginx_time(t), "26/Dec/2026:11:43:30 +0000");
+        assert_eq!(
+            nginx_time(std::time::UNIX_EPOCH),
+            "01/Jan/1970:00:00:00 +0000"
+        );
+    }
+
+    #[test]
     fn content_range() {
         assert_eq!(parse_content_range("bytes 0-99/1000"), Some((0, 99, 1000)));
         assert_eq!(parse_content_range("bytes */1000"), None);
@@ -880,11 +1118,15 @@ mod tests {
         h.insert("connection", "close".parse().unwrap());
         h.insert("user-agent", "x".parse().unwrap());
         h.insert("if-none-match", "\"e\"".parse().unwrap());
-        let cached = upstream_headers(&h, true);
+        let peer: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        let cached = upstream_headers(&h, true, peer);
         assert!(cached.get("range").is_none() && cached.get("if-none-match").is_none());
         assert!(cached.get("connection").is_none());
         assert_eq!(cached.get("user-agent").unwrap(), "x");
-        let pass = upstream_headers(&h, false);
+        assert_eq!(cached.get("x-forwarded-for").unwrap(), "10.0.0.9");
+        assert_eq!(cached.get("x-real-ip").unwrap(), "10.0.0.9");
+        assert!(cached.get(PROCESSED_BY).is_some());
+        let pass = upstream_headers(&h, false, peer);
         assert!(pass.get("range").is_some());
     }
 }

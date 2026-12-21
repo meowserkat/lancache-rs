@@ -127,11 +127,24 @@ pub async fn run(cfg: &Config) -> Result<()> {
     if cfg.dns.enabled {
         let dns = SocketAddr::new(connect_ip, cfg.dns.port);
         println!("2. lancache's DNS server at {dns}");
-        let r = ask(dns, "lancache.steamcontent.com").await.and_then(|ips| {
-            if ips == vec![cache_ip] {
-                Ok(format!("points at the cache ({cache_ip})"))
+        let cache_ips: Vec<IpAddr> = cfg
+            .answer_ips("steam")
+            .into_iter()
+            .map(IpAddr::V4)
+            .collect();
+        let r = match ask(dns, "lancache.steamcontent.com").await {
+            Err(e) if e.to_string().contains("NXDOMAIN") => Ok(vec![]),
+            other => other,
+        }
+        .map(|ips| {
+            if !ips.is_empty() && ips.iter().all(|ip| cache_ips.contains(ip)) {
+                format!("points at the cache ({ips:?})")
             } else {
-                bail!("expected {cache_ip}, got {ips:?}")
+                // Like lancache-dns, lookups from the cache machine itself get real answers.
+                format!(
+                    "DNS server answers (this machine gets the real address {ips:?}, as with \
+                     lancache-dns). From another PC run: nslookup lancache.steamcontent.com {cache_ip}"
+                )
             }
         });
         rep.check("lancache.steamcontent.com", r);

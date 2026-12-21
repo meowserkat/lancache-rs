@@ -6,7 +6,9 @@ One program, runs on **Ubuntu Linux** and **Windows**.
 The first PC to download a game pulls it from the internet. Every PC after that gets it from
 the cache at LAN speed.
 
-It is inspired by [lancache](https://lancache.net/) ([lancachenet on GitHub](https://github.com/lancachenet)),
+It behaves like [lancache](https://lancache.net/) (monolithic + lancache-dns); see
+[docs/lancache-compatibility.md](docs/lancache-compatibility.md) for a line-by-line
+comparison. It is inspired by [lancache](https://lancache.net/) ([lancachenet on GitHub](https://github.com/lancachenet)),
 which builds the same idea from nginx, shell scripts and Docker on Linux. lancache-rs puts
 the pieces into one binary that also runs on Windows, with no Docker needed.
 
@@ -87,9 +89,12 @@ lancache-rs tells you what is likely holding the port. The usual suspects:
 | Option | Default | Meaning |
 |---|---|---|
 | `cache_ip` | (required) | This machine's LAN IP. |
-| `upstream_dns` | `1.1.1.1`, `8.8.8.8` | Real DNS servers. Must not be the cache itself. |
+| `upstream_dns` | `8.8.8.8`, `8.8.4.4` | Real DNS servers (lancache's UPSTREAM_DNS). Must not be the cache itself. |
 | `cache_dir` | `/var/cache/lancache` or `C:\ProgramData\lancache\cache` | Where downloads are stored. |
-| `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this. |
+| `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this (CACHE_DISK_SIZE). |
+| `cache_min_free_gb` | `10` | Free disk space to keep (MIN_FREE_DISK). |
+| `access_log` | `<cache_dir>/logs/access.log` | lancache-format access log. |
+| `dns.answer_ips` | `cache_ip` | IPs given out for cached names (LANCACHE_IP). |
 | `cache_domains.enabled_services` | all | Only cache these services. |
 | `stats.listen` | `127.0.0.1:9581` | Admin page. `0.0.0.0:9581` opens it to the LAN; `""` turns it off. |
 

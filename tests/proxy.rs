@@ -76,6 +76,18 @@ async fn cdn_handle(
             None => full(200, Bytes::copy_from_slice(&data)),
         },
         "/norange/file" => full(200, Bytes::copy_from_slice(&data)),
+        "/redirect/file" => Response::builder()
+            .status(302)
+            .header("location", "/range/file")
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap(),
+        "/echo-headers" => {
+            let mut text = String::new();
+            for (k, v) in req.headers() {
+                text.push_str(&format!("{k}: {}\n", v.to_str().unwrap_or("")));
+            }
+            full(200, Bytes::from(text))
+        }
         "/chunked" => {
             let s = futures_util::stream::iter(vec![
                 Ok::<_, Infallible>(Frame::data(Bytes::from_static(b"hello "))),
@@ -189,7 +201,11 @@ async fn second_download_comes_from_cache() {
     assert_eq!(r.status(), 200);
     assert_eq!(status_of(&r), "MISS");
     assert_eq!(r.headers()["content-length"], SIZE.to_string().as_str());
-    assert_eq!(r.headers()["etag"], "\"abc\"");
+    assert!(
+        r.headers().get("etag").is_none(),
+        "ETag hidden like lancache"
+    );
+    assert_eq!(r.headers()["x-upstream-cache-status"], "MISS");
     assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
     let first_hits = h.cdn.hits("/range/file");
     assert_eq!(first_hits, 4, "one range request per 1 MiB slice");
@@ -262,7 +278,9 @@ async fn errors_and_unknown_lengths_pass_through() {
         assert_eq!(r.status(), 404);
         assert_eq!(status_of(&r), "BYPASS");
     }
-    assert_eq!(h.cdn.hits("/missing"), 2, "errors are not cached");
+    // Each 404 is tried on up to 3 CDN servers (lancache's proxy_next_upstream http_404),
+    // and nothing is cached.
+    assert_eq!(h.cdn.hits("/missing"), 6, "errors are not cached");
 
     let r = h.get("/chunked", None).await;
     assert_eq!(r.status(), 200);
@@ -276,7 +294,7 @@ async fn errors_and_unknown_lengths_pass_through() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
-    assert_eq!(h.cdn.hits("/missing"), 3);
+    assert_eq!(h.cdn.hits("/missing"), 7, "POST is passed through once");
 }
 
 #[tokio::test]
@@ -328,7 +346,10 @@ async fn loops_are_stopped_and_upstream_requests_are_marked() {
     let r = h
         .client
         .get(h.url("cdn.test", "/range/file"))
-        .header("x-lancache-processed-by", "lancache-rs/0.0.0")
+        .header(
+            "x-lancache-processed-by",
+            lancache_rs::proxy::processed_by(),
+        )
         .send()
         .await
         .unwrap();
@@ -391,4 +412,66 @@ async fn head_and_heartbeat() {
         .unwrap();
     assert_eq!(r.status(), 204);
     assert!(r.headers().contains_key("x-lancache-processed-by"));
+}
+
+#[tokio::test]
+async fn redirects_are_followed_and_cached() {
+    let h = start().await;
+    let data = content();
+    let r = h.get("/redirect/file", None).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    let before = h.cdn.hits("/redirect/file");
+    let r = h.get("/redirect/file", None).await;
+    assert_eq!(status_of(&r), "HIT");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..]);
+    assert_eq!(h.cdn.hits("/redirect/file"), before, "served from cache");
+}
+
+#[tokio::test]
+async fn cdn_sees_client_ip_and_loop_marker() {
+    let h = start().await;
+    let r = h.get("/echo-headers?nocache=1", None).await;
+    let text = r.text().await.unwrap();
+    assert!(text.contains("x-forwarded-for: 127.0.0.1"), "{text}");
+    assert!(text.contains("x-real-ip: 127.0.0.1"), "{text}");
+    assert!(text.contains("x-lancache-processed-by: "), "{text}");
+}
+
+#[tokio::test]
+async fn download_finishes_when_client_disconnects() {
+    let h = start().await;
+    let mut r = h.get("/norange/file", None).await;
+    let _first = r.chunk().await.unwrap();
+    drop(r);
+    // The cache keeps downloading and stores the whole file.
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let r = h
+            .client
+            .head(h.url("cdn.test", "/norange/file"))
+            .send()
+            .await
+            .unwrap();
+        if status_of(&r) == "HIT" {
+            assert_eq!(h.cdn.hits("/norange/file"), 1);
+            return;
+        }
+    }
+    panic!("download was abandoned when the client left");
+}
+
+#[tokio::test]
+async fn whoami() {
+    let h = start().await;
+    let r = h
+        .client
+        .get(h.url("cdn.test", "/lancache-whoami"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.starts_with("remote_addr: 127.0.0.1:"), "{text}");
+    assert!(text.contains("(cdn.test)"));
 }

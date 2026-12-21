@@ -21,11 +21,20 @@ fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     p
 }
 
+/// A UDP socket and a TCP listener on the same free port.
+async fn bind_pair() -> (UdpSocket, TcpListener, SocketAddr) {
+    loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            return (udp, tcp, addr);
+        }
+    }
+}
+
 /// Fake upstream: answers every query with 93.184.216.34 (UDP and TCP).
 async fn fake_upstream() -> SocketAddr {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    let (udp, tcp, addr) = bind_pair().await;
     let answer = |pkt: &[u8]| {
         let q = parse_query(pkt).unwrap();
         lancache_rs::dns::build_answer(pkt, &q, &[Ipv4Addr::new(93, 184, 216, 34)], 300)
@@ -58,14 +67,14 @@ async fn start(upstream: Vec<SocketAddr>) -> (SocketAddr, Arc<Stats>) {
     let stats = Arc::new(Stats::default());
     let server = Arc::new(DnsServer {
         domains: Arc::new(domains),
-        cache_ip: Ipv4Addr::new(10, 0, 0, 2),
+        answer_ips: vec![Ipv4Addr::new(10, 0, 0, 2)],
+        service_ips: Default::default(),
+        passthru: vec!["127.0.0.2".parse().unwrap()],
         upstream,
         ttl: 60,
         stats: stats.clone(),
     });
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    let (udp, tcp, addr) = bind_pair().await;
     tokio::spawn(server.clone().serve_udp(udp));
     tokio::spawn(server.serve_tcp(tcp));
     (addr, stats)
@@ -151,4 +160,21 @@ async fn answers_quickly_when_one_upstream_is_dead() {
         started.elapsed() < Duration::from_secs(1),
         "upstreams are asked in parallel"
     );
+}
+
+#[tokio::test]
+async fn passthru_clients_get_real_answers() {
+    // lancache-dns never rewrites lookups from the cache itself (rpz-passthru).
+    let up = fake_upstream().await;
+    let (addr, _) = start(vec![up]).await;
+    let sock = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    sock.send_to(&query(11, "lancache.steamcontent.com", 1), addr)
+        .await
+        .unwrap();
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last_ip(&buf[..n]), [93, 184, 216, 34]);
 }
