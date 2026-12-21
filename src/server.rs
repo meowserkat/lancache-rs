@@ -1,7 +1,7 @@
 //! Starts every enabled part of the cache and runs until shutdown.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
