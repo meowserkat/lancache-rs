@@ -109,6 +109,7 @@ listen = "127.0.0.1:{stats}"
         ("api/series?seconds=60", "["),
         ("api/requests", "["),
         ("api/system", "\"cache_ip\": \"10.1.2.3\""),
+        ("api/sessions", "\"current\":true"),
     ] {
         let body = client
             .get(format!("http://127.0.0.1:{stats}/{path}"))

@@ -219,7 +219,7 @@ impl Stats {
     }
 
     /// Take a one-second sample (called once a second).
-    pub fn sample(&self, now_unix: u64) {
+    pub fn sample(&self, now_unix: u64) -> Sample {
         let t = self.totals();
         let mut h = self.history.lock().unwrap();
         let l = h.last;
@@ -242,6 +242,7 @@ impl Stats {
             h.samples.pop_front();
         }
         h.samples.push_back(sample);
+        sample
     }
 
     /// The last `seconds` of samples, oldest first.

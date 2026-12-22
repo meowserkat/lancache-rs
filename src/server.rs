@@ -25,6 +25,7 @@ use crate::dns::DnsServer;
 use crate::domains::{self, DomainMap};
 use crate::net::{bind_tcp, bind_udp};
 use crate::proxy::Proxy;
+use crate::session::Sessions;
 use crate::sni::SniProxy;
 use crate::stats::{HISTORY_SECS, Stats, human_bytes};
 use crate::upstream::Upstream;
@@ -145,17 +146,28 @@ impl App {
             });
         }
 
-        // One sample a second for the dashboard's charts.
+        // This run of the cache is one session; past sessions are kept in the cache folder.
+        let sessions = Arc::new(Sessions::start(
+            Some(cfg.cache_dir.join("sessions")),
+            now_secs(),
+        ));
+
+        // One sample a second for the dashboard's charts and the session record.
         {
             let stats = self.stats.clone();
             let cache = self.cache.clone();
+            let sessions = sessions.clone();
             tasks.spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     stats.set_cache_size(cache.stored_bytes());
-                    stats.sample(now_secs());
+                    let sample = stats.sample(now_secs());
+                    if sessions.record(&sample) {
+                        let sessions = sessions.clone();
+                        tokio::task::spawn_blocking(move || sessions.save());
+                    }
                 }
             });
         }
@@ -168,6 +180,7 @@ impl App {
                 services: self.domains.services(),
                 hostnames: self.domains.len(),
                 hostname: crate::proxy::processed_by().to_string(),
+                sessions: sessions.clone(),
             });
             tasks.spawn(serve_stats(listener, info));
             info!("admin page at http://{addr}/");
@@ -202,9 +215,11 @@ impl App {
         tokio::select! {
             _ = shutdown => {
                 info!("shutting down");
+                sessions.finish(now_secs());
                 Ok(())
             }
             Some(res) = tasks.join_next() => {
+                sessions.finish(now_secs());
                 res??;
                 Ok(())
             }
@@ -221,6 +236,7 @@ struct AdminInfo {
     services: Vec<String>,
     hostnames: usize,
     hostname: String,
+    sessions: Arc<Sessions>,
 }
 
 #[derive(Serialize)]
@@ -291,6 +307,11 @@ impl AdminInfo {
             "/api/requests" => {
                 json(serde_json::to_vec(&self.stats.recent_requests()).unwrap_or_default())
             }
+            "/api/sessions" => json(serde_json::to_vec(&self.sessions.list()).unwrap_or_default()),
+            p if p.starts_with("/api/sessions/") => match self.sessions.get(&p[14..]) {
+                Some(s) => json(serde_json::to_vec(&s).unwrap_or_default()),
+                None => (404, "text/plain", Bytes::from_static(b"no such session\n")),
+            },
             "/api/system" => json(serde_json::to_vec_pretty(&self.system()).unwrap_or_default()),
             _ => (404, "text/plain", Bytes::from_static(b"not found\n")),
         }

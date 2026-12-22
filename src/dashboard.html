@@ -89,6 +89,10 @@ table.data td.r, table.data th.r { text-align: right; }
 .b-MISS { color: #ffb48a; border-color: #8a4420; }
 .b-BYPASS { color: #6fe0c6; border-color: #116b59; }
 .b-other { color: var(--muted); border-color: var(--line); }
+table.data tr.sel td { background: var(--panel2); }
+table.data tr.click { cursor: pointer; }
+table.data tr.click:hover td { background: #23282e; }
+.run { color: var(--good); font-size: 11px; font-weight: 600; margin-left: 6px; }
 .url { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; }
 .kv div:nth-child(odd) { color: var(--muted); }
@@ -122,6 +126,7 @@ table.data td.r, table.data th.r { text-align: right; }
     <a href="#traffic">Traffic</a>
     <a href="#internet">From the internet</a>
     <a href="#services">Services</a>
+    <a href="#sessions">Sessions</a>
     <a href="#requests">Requests</a>
     <a href="#dns">DNS</a>
     <a href="#system">System</a>
@@ -176,6 +181,19 @@ table.data td.r, table.data th.r { text-align: right; }
       <h2>Services</h2>
       <p class="sub">Each game service since the cache started. The bar shows the share served from cache (blue) and from internet (orange).</p>
       <div class="card"><table class="data" id="svc"></table></div>
+    </section>
+
+    <section id="sessions">
+      <h2>Sessions</h2>
+      <p class="sub">A session is one run of the cache, from when it starts to when it stops. Past sessions are kept in the cache folder (the last 100). Click a session to see its bandwidth over time.</p>
+      <div class="card"><div class="scroll" style="max-height:300px"><table class="data" id="sess"></table></div></div>
+      <div class="card chartcard" style="margin-top:12px">
+        <div>
+          <div class="chead"><h3 id="sess-title">This session</h3><span class="unit" id="u-session"></span></div>
+          <div class="plot" id="c-session"></div>
+        </div>
+        <div id="lg-session"></div>
+      </div>
     </section>
 
     <section id="requests">
@@ -278,22 +296,30 @@ class Chart {
   }
   visible() { return this.defs.filter((d) => !this.hidden.has(d.name)); }
   setData(data) { this.data = data; this.draw(); this.drawLegend(); }
-  // Average samples into at most one bucket per pixel column.
-  buckets(w) {
+  // The time span shown: the global window for live charts, or opts.domain() for sessions.
+  domain() {
+    if (this.opts.domain) return this.opts.domain();
     const data = this.data || [];
-    const now = data.length ? data[data.length - 1].t : Math.floor(Date.now() / 1000);
-    const t0 = now - windowSecs + 1;
-    const n = Math.max(1, Math.min(windowSecs, Math.floor(w)));
-    const per = windowSecs / n;
+    const t1 = data.length ? data[data.length - 1].t : Math.floor(Date.now() / 1000);
+    return { t0: t1 - windowSecs + 1, t1, step: 1 };
+  }
+  // Group samples into buckets of a whole number of seconds, aligned to the clock, so a
+  // bucket always holds the same samples: past points don't change as new data arrives.
+  buckets(w) {
+    const { t0, t1, step } = this.domain();
+    const span = Math.max(step, t1 - t0 + step);
+    const per = Math.max(step, Math.ceil(span / Math.max(1, w) / step) * step);
+    const first = Math.floor(t0 / per) * per;
     const out = [];
-    for (let i = 0; i < n; i++) out.push({ t: t0 + Math.floor(i * per), sums: this.defs.map(() => 0), c: 0 });
-    for (const s of data) {
-      const i = Math.floor((s.t - t0) / per);
-      if (i < 0 || i >= n) continue;
-      const b = out[i]; b.c++;
+    for (let bt = first; bt <= t1; bt += per) out.push({ t: bt, sums: this.defs.map(() => 0), c: 0 });
+    for (const s of this.data || []) {
+      if (s.t < first || s.t > t1) continue;
+      const b = out[Math.floor((s.t - first) / per)];
+      if (!b) continue;
+      b.c++;
       this.defs.forEach((d, k) => { b.sums[k] += d.get(s); });
     }
-    return { out, t0, now };
+    return { out, t0, t1, span, per };
   }
   draw() {
     const cv = this.canvas, dpr = window.devicePixelRatio || 1;
@@ -302,17 +328,18 @@ class Chart {
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
     const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
     const padL = 56, padR = 8, padT = 8, padB = 22, pw = W - padL - padR, ph = H - padT - padB;
-    const { out, t0, now } = this.buckets(pw);
+    const { out, t0, span, per } = this.buckets(pw);
+    const tx = (t) => padL + ((t - t0) / span) * pw;
+    // A bucket is drawn at its middle, clamped to the plot.
+    const x = (i) => Math.max(padL, Math.min(padL + pw, tx(out[i].t + per / 2)));
     const vis = this.defs.map((d) => !this.hidden.has(d.name));
     const val = (b, k) => (b.c ? b.sums[k] / b.c : null);
     const mirrored = this.defs.some((d) => d.sign < 0);
     let up = 0, down = 0;
     for (const b of out) {
-      let su = 0, sd = 0;
       this.defs.forEach((d, k) => {
         if (!vis[k]) return; const v = val(b, k); if (v == null) return;
-        const x = this.opts.stack ? (d.sign < 0 ? (sd += v) : (su += v)) : v;
-        if (d.sign < 0) down = Math.max(down, x); else up = Math.max(up, x);
+        if (d.sign < 0) down = Math.max(down, v); else up = Math.max(up, v);
       });
     }
     const scale = this.defs[0].scale || ((v) => v);
@@ -321,7 +348,6 @@ class Chart {
     const total = up + down;
     const zeroY = padT + ph * (up / total);
     const y = (v) => zeroY - (v / total) * ph;
-    const x = (i) => padL + (i + 0.5) * (pw / out.length);
     // grid + y labels
     g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle"; g.textAlign = "right";
     const ticks = mirrored ? [up, up / 2, 0, -down / 2, -down] : [up, up * 0.75, up / 2, up / 4, 0];
@@ -333,43 +359,42 @@ class Chart {
     }
     // x labels
     g.textAlign = "center"; g.textBaseline = "top";
-    const step = windowSecs <= 300 ? 60 : windowSecs <= 900 ? 180 : 600;
-    for (let t = Math.ceil(t0 / step) * step; t <= now; t += step) {
-      const xx = padL + ((t - t0) / windowSecs) * pw;
+    const steps = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800];
+    const tstep = steps.find((st) => span / st <= Math.max(3, pw / 110)) || 604800;
+    const tz = new Date().getTimezoneOffset() * 60;
+    for (let t = Math.ceil((t0 - tz) / tstep) * tstep + tz; t <= t0 + span; t += tstep) {
+      const xx = tx(t);
       if (xx < padL + 24 || xx > W - padR - 30) continue;
-      g.fillStyle = C.faint; g.fillText(new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), xx, H - padB + 6);
+      const d = new Date(t * 1000);
+      const label = span > 2 * 86400 && tstep >= 86400 ? d.toLocaleDateString([], { month: "short", day: "numeric" })
+        : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      g.fillStyle = C.faint; g.fillText(label, xx, H - padB + 6);
     }
-    // series: areas (10% fill) + 2px lines; stacked when asked
-    const base = out.map(() => ({ up: 0, down: 0 }));
+    // series: areas (faint fill) + 2px lines; gaps where there is no data
     this.defs.forEach((d, k) => {
       if (!vis[k]) return;
-      const pts = [];
-      out.forEach((b, i) => {
-        const v = val(b, k); if (v == null) { pts.push(null); return; }
-        const sv = scale(v) * (d.sign < 0 ? -1 : 1);
-        const from = this.opts.stack ? (d.sign < 0 ? base[i].down : base[i].up) : 0;
-        const to = from + sv;
-        if (this.opts.stack) { if (d.sign < 0) base[i].down = to; else base[i].up = to; }
-        pts.push([x(i), y(to), y(from)]);
-      });
-      // runs of known points
       let run = [];
       const flush = () => {
         if (run.length) {
           g.beginPath(); run.forEach((p, j) => (j ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])));
-          for (let j = run.length - 1; j >= 0; j--) g.lineTo(run[j][0], run[j][2]);
-          g.closePath(); g.fillStyle = d.color + (this.opts.stack ? "55" : "2e"); g.fill();
+          g.lineTo(run[run.length - 1][0], zeroY); g.lineTo(run[0][0], zeroY);
+          g.closePath(); g.fillStyle = d.color + "2e"; g.fill();
           g.beginPath(); run.forEach((p, j) => (j ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])));
           g.strokeStyle = d.color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
         }
         run = [];
       };
-      pts.forEach((p) => (p ? run.push(p) : flush())); flush();
+      out.forEach((b, i) => {
+        const v = val(b, k);
+        if (v == null) flush(); else run.push([x(i), y(scale(v) * (d.sign < 0 ? -1 : 1))]);
+      });
+      flush();
     });
     // crosshair + tooltip
     this.tip.style.display = "none";
     if (this.hover != null && this.hover >= padL && this.hover <= W - padR) {
-      const i = Math.max(0, Math.min(out.length - 1, Math.floor((this.hover - padL) / (pw / out.length))));
+      let i = 0, best = Infinity;
+      out.forEach((_, j) => { const dx = Math.abs(x(j) - this.hover); if (dx < best) { best = dx; i = j; } });
       const b = out[i], xx = Math.round(x(i)) + 0.5;
       g.strokeStyle = "#6e7681"; g.lineWidth = 1; g.setLineDash([3, 3]);
       g.beginPath(); g.moveTo(xx, padT); g.lineTo(xx, padT + ph); g.stroke(); g.setLineDash([]);
@@ -379,7 +404,8 @@ class Chart {
         if (v != null) { g.fillStyle = d.color; g.strokeStyle = C.panel; g.lineWidth = 2; g.beginPath(); g.arc(xx, y(scale(v) * (d.sign < 0 ? -1 : 1)), 4, 0, 7); g.fill(); g.stroke(); }
         rows += `<div class="row"><span class="sw" style="background:${d.color}"></span><span class="n">${esc(d.name)}</span><b>${v == null ? "-" : esc(d.fmt(v))}</b></div>`;
       });
-      this.tip.innerHTML = `<div class="tt">${clock(b.t)}</div>${rows}`;
+      const when = per >= 86400 ? new Date(b.t * 1000).toLocaleDateString() : (span > 86400 ? new Date(b.t * 1000).toLocaleDateString([], { month: "short", day: "numeric" }) + " " : "") + clock(b.t);
+      this.tip.innerHTML = `<div class="tt">${when}${per > 1 ? ` <span style="color:${C.faint}">(${fmtPer(per)} average)</span>` : ""}</div>${rows}`;
       this.tip.style.display = "block";
       const tw = this.tip.offsetWidth;
       this.tip.style.left = (xx + 14 + tw > W ? xx - 14 - tw : xx + 14) + "px";
@@ -388,9 +414,8 @@ class Chart {
   }
   drawLegend() {
     if (!this.legend) return;
-    const data = this.data || [];
-    const now = data.length ? data[data.length - 1].t : 0;
-    const win = data.filter((s) => s.t > now - windowSecs);
+    const { t0, t1 } = this.domain();
+    const win = (this.data || []).filter((s) => s.t >= t0 && s.t <= t1);
     let html = `<table class="legend"><thead><tr><th>Name</th><th>Last</th><th>Mean</th><th>Max</th></tr></thead><tbody>`;
     this.defs.forEach((d) => {
       const vals = win.map(d.get);
@@ -410,6 +435,7 @@ class Chart {
     }));
   }
 }
+function fmtPer(s) { return s < 60 ? s + " s" : s < 3600 ? (s / 60) + " min" : (s / 3600) + " h"; }
 function niceMax(v) {
   if (!(v > 0)) return 1;
   const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
@@ -436,7 +462,7 @@ const traffic = new Chart("c-traffic", "lg-traffic", [
 const internet = new Chart("c-internet", "lg-internet", [
   rateDef("Cache misses", C.internet, (s) => Math.max(0, s.internet_bytes - s.bypass_bytes - s.https_bytes)),
   rateDef("Not cacheable", C.other, (s) => s.bypass_bytes + s.https_bytes),
-], {});
+]);
 const requests = new Chart("c-requests", "lg-requests", [countDef("Requests", C.cache, "requests")]);
 const dns = new Chart("c-dns", "lg-dns", [
   countDef("Pointed at cache", C.cache, "dns_cached"),
@@ -528,19 +554,74 @@ function renderSystem() {
   ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
 }
 
+// ---------- sessions ----------
+let sessions = [], selectedSession = null, sessionData = null;
+const minuteRate = (key) => (m) => m[key] / 60;
+const sessionChart = new Chart("c-session", "lg-session", [
+  rateDef("From cache", C.cache, minuteRate("cache_bytes"), 1),
+  rateDef("From internet", C.internet, minuteRate("internet_bytes"), -1),
+], {
+  domain: () => {
+    const s = sessionData ? sessionData : null;
+    if (!s) { const n = Math.floor(Date.now() / 1000); return { t0: n - 3600, t1: n, step: 60 }; }
+    const t0 = s.started - (s.started % 60);
+    const end = s.current ? Math.floor(Date.now() / 1000) : (s.ended || s.last_update);
+    return { t0, t1: Math.max(t0 + 60, end - (end % 60)), step: 60 };
+  },
+  note: () => {
+    if (!sessionData) return "";
+    const s = sessionData;
+    return `Downloaded <b>${fmtBytes(s.internet_bytes)}</b> from the internet, served <b>${fmtBytes(s.cache_bytes)}</b> from cache. Busiest second: ${fmtRate(s.cache_peak)} from cache, ${fmtRate(s.internet_peak)} from internet. Each point is a 1 minute average.`;
+  },
+});
+function sessionEnd(s) { return s.current ? Math.floor(Date.now() / 1000) : (s.ended || s.last_update); }
+function renderSessions() {
+  if (!sessions.length) { $("sess").innerHTML = `<tr><td class="empty">No sessions yet.</td></tr>`; return; }
+  $("sess").innerHTML = `<thead><tr><th>Started</th><th class="r">Duration</th><th class="r">Downloaded from internet</th><th class="r">Served from cache</th><th class="r">Hit ratio</th><th class="r">Peak from cache</th><th class="r">Peak from internet</th></tr></thead><tbody>` +
+    sessions.map((s) => {
+      const tot = s.cache_bytes + s.internet_bytes;
+      const sel = selectedSession === s.id ? " sel" : "";
+      const end = s.current ? `<span class="run">● running</span>` : (s.ended ? "" : ` <span style="color:${C.faint}" title="The cache did not shut down cleanly; this is the last time it was saved">(stopped unexpectedly)</span>`);
+      return `<tr class="click${sel}" data-id="${esc(s.id)}"><td>${esc(new Date(s.started * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}${end}</td>
+        <td class="r">${fmtDur(Math.max(0, sessionEnd(s) - s.started))}</td><td class="r">${fmtBytes(s.internet_bytes)}</td><td class="r">${fmtBytes(s.cache_bytes)}</td>
+        <td class="r">${tot ? ((s.cache_bytes / tot) * 100).toFixed(1) + "%" : "-"}</td><td class="r">${fmtRate(s.cache_peak)}</td><td class="r">${fmtRate(s.internet_peak)}</td></tr>`;
+    }).join("") + "</tbody>";
+  $("sess").querySelectorAll("tr.click").forEach((tr) => tr.addEventListener("click", () => { selectedSession = tr.dataset.id; renderSessions(); loadSession(); }));
+}
+async function loadSession() {
+  if (!selectedSession) return;
+  try {
+    const s = await getJSON("api/sessions/" + encodeURIComponent(selectedSession));
+    if (s.id !== selectedSession) return;
+    sessionData = s;
+    $("sess-title").textContent = s.current ? "This session" : "Session of " + new Date(s.started * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    $("u-session").textContent = rateUnit();
+    sessionChart.setData(s.minutes);
+  } catch (e) { /* shown by the main error banner */ }
+}
+
 // ---------- polling ----------
 async function getJSON(u) { const r = await fetch(u, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.json(); }
 let tick = 0;
 async function refresh() {
   if (!live) return;
   try {
-    const want = series.length ? 5 : windowSecs;
+    const lastT = series.length ? series[series.length - 1].t : 0;
+    const want = series.length ? Math.min(windowSecs, Math.max(5, Math.floor(Date.now() / 1000) - lastT + 5)) : windowSecs;
     const [s, st, rq] = await Promise.all([getJSON("api/series?seconds=" + Math.max(want, 5)), getJSON("api/stats"), getJSON("api/requests")]);
     if (!series.length || want === windowSecs) series = s;
     else { const last = series.at(-1).t; for (const x of s) if (x.t > last) series.push(x); }
     if (series.length > 3600) series = series.slice(-3600);
     snap = st;
-    if (tick++ % 15 === 0 || !sys) sys = await getJSON("api/system");
+    if (tick % 15 === 0 || !sys) sys = await getJSON("api/system");
+    if (tick % 5 === 0) {
+      sessions = await getJSON("api/sessions");
+      if (!selectedSession && sessions.length) selectedSession = sessions[0].id;
+      const sel = sessions.find((x) => x.id === selectedSession);
+      renderSessions();
+      if (sel && (sel.current || !sessionData || sessionData.id !== sel.id)) loadSession();
+    }
+    tick++;
     $("err").style.display = "none";
     charts.forEach((c) => c.setData(series));
     renderOverview(); renderServices(); renderRecent(rq); renderSystem(); renderTrafficTable();
@@ -553,7 +634,8 @@ function setSeg(id, attr, val) { document.querySelectorAll(`#${id} button`).forE
 setSeg("units", "u", units); setSeg("window", "s", windowSecs);
 $("units").addEventListener("click", (e) => {
   const u = e.target.dataset.u; if (!u) return; units = u; localStorage.setItem("lc-units", u); setSeg("units", "u", u);
-  charts.forEach((c) => c.setData(series)); renderOverview(); renderTrafficTable();
+  charts.forEach((c) => c.setData(series)); renderOverview(); renderTrafficTable(); renderSessions();
+  if (sessionData) { $("u-session").textContent = rateUnit(); sessionChart.setData(sessionData.minutes); }
 });
 $("window").addEventListener("click", (e) => {
   const s = +e.target.dataset.s; if (!s) return; windowSecs = s; localStorage.setItem("lc-window", s); setSeg("window", "s", s); reload();
@@ -561,12 +643,21 @@ $("window").addEventListener("click", (e) => {
 $("live").addEventListener("click", () => {
   live = !live; $("live").classList.toggle("paused", !live); $("livetxt").textContent = live ? "Live" : "Paused"; if (live) reload();
 });
-// highlight the section in view
+// Highlight the menu item for the section at the top of the screen (just below the top bar).
 const links = [...document.querySelectorAll("nav a")];
-const io = new IntersectionObserver((es) => es.forEach((e) => {
-  if (e.isIntersecting) links.forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id));
-}), { rootMargin: "-50% 0px -45% 0px" });
-document.querySelectorAll("main section").forEach((s) => io.observe(s));
+const sections = [...document.querySelectorAll("main section")];
+function markNav() {
+  const top = 46 + 24;
+  let cur = sections[0];
+  for (const sec of sections) if (sec.getBoundingClientRect().top <= top) cur = sec;
+  // At the very bottom, the last section can't scroll to the top; select it anyway.
+  if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) cur = sections[sections.length - 1];
+  links.forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#" + cur.id));
+}
+window.addEventListener("scroll", markNav, { passive: true });
+window.addEventListener("resize", markNav);
+links.forEach((a) => a.addEventListener("click", () => setTimeout(markNav, 50)));
+markNav();
 
 reload();
 setInterval(refresh, 1000);

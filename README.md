@@ -19,7 +19,7 @@ the pieces into one binary that also runs on Windows, with no Docker needed.
 | DNS server | 53 | Answers the download hostnames of supported services with the cache's IP, using the community [cache-domains](https://github.com/uklans/cache-domains) lists. Forwards everything else to your normal DNS (`upstream_dns`). |
 | Caching proxy | 80 | Launchers download over plain HTTP. Each file is stored on disk in 1 MiB slices; slices already stored are served from disk, missing ones are fetched once from the real CDN, even when many PCs ask at the same time. |
 | HTTPS pass-through | 443 | HTTPS can't be cached, so connections to cached hostnames are passed to the real server unchanged (logins, manifests). |
-| Admin page | 9581 (localhost) | Live dashboard at `http://127.0.0.1:9581/`, styled after Netdata: per-second charts of traffic served from cache vs pulled from the internet, gauges, per-service split, recent requests, DNS activity and system details. JSON at `/api/stats`, `/api/series?seconds=N`, `/api/requests` and `/api/system`. |
+| Admin page | 9581 (localhost) | Live dashboard at `http://127.0.0.1:9581/`, styled after Netdata: per-second charts of traffic served from cache vs pulled from the internet, gauges, per-service split, recent requests, DNS activity, system details and past sessions (each run of the cache, with totals and bandwidth over time, kept in `<cache_dir>/sessions/`). JSON at `/api/stats`, `/api/series?seconds=N`, `/api/requests`, `/api/system` and `/api/sessions`. |
 
 Services covered are whatever cache-domains lists (27 services at the time of writing),
 including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update), `riot`,

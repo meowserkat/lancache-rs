@@ -75,7 +75,19 @@ fn init_logging(log_file: Option<PathBuf>) {
     }
 }
 
+/// Ctrl+C, or SIGTERM on Linux (what `systemctl stop` sends), so the session is saved.
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
 }
 

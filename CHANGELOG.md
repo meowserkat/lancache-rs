@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.11] - 2026-12-22
+
+### Added
+- Sessions: each run of the cache, from start to stop, is recorded with its total downloaded
+  from the internet, total served from cache, peaks and a per-minute bandwidth history. Saved
+  to `<cache_dir>/sessions/` every minute and at shutdown; the last 100 are kept. New
+  Sessions section on the dashboard and `/api/sessions`, `/api/sessions/<id>`.
+- `systemctl stop` (SIGTERM) now shuts down cleanly on Linux, like Ctrl+C.
+
+### Fixed
+- Dashboard charts: past points no longer change every second. Samples are grouped into
+  clock-aligned time slots, so each point keeps its value as new data arrives.
+- Dashboard menu: the highlighted item is now the section at the top of the screen.
+
 ## [0.0.10] - 2026-12-22
 
 ### Added
