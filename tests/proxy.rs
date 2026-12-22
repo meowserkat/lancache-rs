@@ -219,6 +219,32 @@ async fn second_download_comes_from_cache() {
     let snap = h.stats.snapshot();
     assert_eq!(snap.miss_bytes, SIZE as u64);
     assert_eq!(snap.hit_bytes, SIZE as u64);
+    // The server drops a finished response body just after the client has read it.
+    for _ in 0..100 {
+        if h.stats.snapshot().active_requests == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        h.stats.snapshot().active_requests,
+        0,
+        "finished downloads are no longer active"
+    );
+    assert_eq!(snap.services["testcdn"].requests, 2);
+    // The dashboard's request list, newest first.
+    let recent = h.stats.recent_requests();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].cache, "HIT");
+    assert_eq!(recent[1].cache, "MISS");
+    assert_eq!(recent[0].bytes, SIZE as u64);
+    // The one-second samples split cache from internet.
+    h.stats.sample(1);
+    let s = h.stats.series(1)[0];
+    assert_eq!(
+        (s.cache_bytes, s.internet_bytes),
+        (SIZE as u64, SIZE as u64)
+    );
 }
 
 #[tokio::test]
@@ -285,6 +311,10 @@ async fn errors_and_unknown_lengths_pass_through() {
     let r = h.get("/chunked", None).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.text().await.unwrap(), "hello world");
+    assert!(
+        h.stats.snapshot().bypass_bytes >= 11,
+        "uncached bytes are counted as internet traffic"
+    );
 
     let r = h
         .client

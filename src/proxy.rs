@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::cache::{Cache, META_LOCK, Meta, now_secs};
 use crate::config::Config;
 use crate::domains::DomainMap;
-use crate::stats::Stats;
+use crate::stats::{RequestEntry, Stats};
 use crate::upstream::Upstream;
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -186,8 +186,10 @@ pub fn nginx_time(t: std::time::SystemTime) -> String {
 }
 
 /// Appends lines to lancache's access.log.
+/// Lines are buffered and written once a second, so a burst of small Steam chunk requests
+/// doesn't turn into a burst of tiny disk writes.
 pub struct AccessLog {
-    file: std::sync::Mutex<std::fs::File>,
+    file: std::sync::Mutex<std::io::BufWriter<std::fs::File>>,
 }
 
 impl AccessLog {
@@ -200,7 +202,7 @@ impl AccessLog {
             .append(true)
             .open(path)?;
         Ok(Self {
-            file: std::sync::Mutex::new(file),
+            file: std::sync::Mutex::new(std::io::BufWriter::with_capacity(256 * 1024, file)),
         })
     }
 
@@ -208,6 +210,13 @@ impl AccessLog {
         use std::io::Write;
         if let Ok(mut f) = self.file.lock() {
             let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn flush(&self) {
+        use std::io::Write;
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
         }
     }
 }
@@ -318,7 +327,11 @@ fn upstream_headers(client: &HeaderMap, cached: bool, peer: std::net::IpAddr) ->
     out
 }
 
-fn reqwest_to_hyper(resp: reqwest::Response, cache_status: &'static str) -> Response<Body> {
+fn reqwest_to_hyper(
+    resp: reqwest::Response,
+    cache_status: &'static str,
+    stats: &Arc<Stats>,
+) -> Response<Body> {
     let mut out = Response::builder().status(resp.status());
     if let Some(h) = out.headers_mut() {
         for (name, value) in resp.headers() {
@@ -330,11 +343,27 @@ fn reqwest_to_hyper(resp: reqwest::Response, cache_status: &'static str) -> Resp
     }
     let body = StreamBody::new(
         resp.bytes_stream()
-            .map_ok(Frame::data)
+            .map_ok({
+                // Count uncached bytes as they flow, so the dashboard shows them live.
+                let stats = stats.clone();
+                move |b| {
+                    stats.bypass_bytes(b.len() as u64);
+                    Frame::data(b)
+                }
+            })
             .map_err(io::Error::other),
     );
     out.body(BodyExt::boxed_unsync(body))
         .unwrap_or_else(|_| full(StatusCode::BAD_GATEWAY, "bad upstream response"))
+}
+
+/// Marks a request finished when the response body is dropped.
+struct ActiveGuard(Arc<Stats>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.request_finished();
+    }
 }
 
 /// Everything about one cacheable request.
@@ -415,6 +444,19 @@ impl Proxy {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        if self.access_log.is_some() {
+            let this = Arc::downgrade(&self);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    let Some(p) = this.upgrade() else { break };
+                    if let Some(log) = &p.access_log {
+                        log.flush();
+                    }
+                }
+            });
+        }
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(v) => v,
@@ -431,6 +473,8 @@ impl Proxy {
                 let svc = service_fn(move |req| this.clone().handle(req, peer, local));
                 if let Err(e) = hyper::server::conn::http1::Builder::new()
                     .keep_alive(true)
+                    // Steam pipelines chunk requests; send replies in batches, like nginx.
+                    .pipeline_flush(true)
                     .serve_connection(TokioIo::new(stream), svc)
                     .await
                 {
@@ -447,6 +491,7 @@ impl Proxy {
         local: SocketAddr,
     ) -> Result<Response<Body>, Infallible> {
         self.stats.http_request();
+        self.stats.request_started();
         let started = std::time::Instant::now();
         let method = req.method().clone();
         let uri = req.uri().clone();
@@ -482,7 +527,24 @@ impl Proxy {
                 resp.body().size_hint().exact().map(|n| n.to_string())
             })
             .unwrap_or_else(|| "0".to_string());
-        info!(
+        let status = resp.status().as_u16();
+        if cache != "-" || status != 204 {
+            self.stats.record_request(RequestEntry {
+                t: now_secs(),
+                client: peer.ip().to_string(),
+                service: identifier.clone(),
+                method: method.to_string(),
+                host: host.clone(),
+                path: path_q.chars().take(300).collect(),
+                status,
+                cache: cache.clone(),
+                bytes: bytes.parse().unwrap_or(0),
+                ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        // Per-request console lines are at debug level: a busy LAN party makes thousands a
+        // second, and the Windows console is slow. access.log keeps every request.
+        debug!(
             target: "lancache::access",
             "[{identifier}] {} {method} http://{host}{path_q} {} {cache} {bytes}B range={range:?} {}ms",
             peer.ip(),
@@ -502,7 +564,14 @@ impl Proxy {
             );
             log.write(&line);
         }
-        Ok(resp)
+        // The request stays "active" until its body has been sent or the client went away.
+        let guard = ActiveGuard(self.stats.clone());
+        Ok(resp.map(move |b| {
+            BodyExt::boxed_unsync(b.map_frame(move |f| {
+                let _ = &guard;
+                f
+            }))
+        }))
     }
 
     /// lancache's `$cacheidentifier`: "steam" for Steam clients, the cache-domains service for
@@ -631,7 +700,7 @@ impl Proxy {
             FirstFetch::Whole(meta, resp, guard) => {
                 Ok(self.respond_whole(job, meta, resp, guard, range))
             }
-            FirstFetch::Pass(resp) => Ok(reqwest_to_hyper(resp, "BYPASS")),
+            FirstFetch::Pass(resp) => Ok(reqwest_to_hyper(resp, "BYPASS", &self.stats)),
         }
     }
 
@@ -656,7 +725,7 @@ impl Proxy {
             .send()
             .await
             .map_err(|e| anyhow!("fetching {url}: {}", error_chain(&e)))?;
-        Ok(reqwest_to_hyper(resp, "BYPASS"))
+        Ok(reqwest_to_hyper(resp, "BYPASS", &self.stats))
     }
 
     async fn get_range(&self, job: &Job, start: u64, end: u64) -> Result<reqwest::Response> {
@@ -713,7 +782,6 @@ impl Proxy {
                 }
                 self.cache.write_slice(&job.key, 0, &body).await?;
                 self.cache.write_meta(&job.key, &meta).await?;
-                self.stats.add_cache_size(body.len() as u64);
                 info!(service = %job.service, url = %job.url, size = total, "caching new download");
                 Ok(FirstFetch::Meta(meta, Some(body)))
             }
@@ -877,7 +945,6 @@ impl Proxy {
                         return Err(io::Error::other("download longer than announced"));
                     }
                     stats.miss(&job.service, chunk.len() as u64);
-                    stats.add_cache_size(chunk.len() as u64);
                     buf.extend_from_slice(&chunk);
                     while buf.len() as u64 >= s {
                         let slice = buf.split_to(s as usize);
@@ -1031,7 +1098,6 @@ impl SliceFetcher {
             );
         }
         self.cache.write_slice(&self.job.key, idx, &data).await?;
-        self.stats.add_cache_size(len);
         self.stats.miss(svc, len);
         Ok(data)
     }

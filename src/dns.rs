@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
+use crate::dnscache::{self, DnsCache};
 use crate::domains::DomainMap;
 use crate::stats::Stats;
 
@@ -188,6 +189,8 @@ pub struct DnsServer {
     pub upstream: Vec<SocketAddr>,
     pub ttl: u32,
     pub stats: Arc<Stats>,
+    /// Answers from upstream, reused until their TTL runs out (bind does the same).
+    pub cache: DnsCache,
 }
 
 enum Decision {
@@ -323,11 +326,22 @@ impl DnsServer {
             Decision::Reply(r) => Some(r),
             Decision::Drop => None,
             Decision::Forward => {
+                let q = parse_query(pkt);
+                let key = q.as_ref().and_then(|q| dnscache::key(pkt, q, tcp));
+                if let (Some(k), Some(q)) = (&key, &q)
+                    && let Some(r) = self.cache.get(k, pkt, q)
+                {
+                    self.stats.dns_cache_hit();
+                    return Some(r);
+                }
                 let resp = if tcp {
                     self.forward_tcp(pkt).await
                 } else {
                     self.forward_udp(pkt).await
                 };
+                if let (Some(k), Some(r)) = (key, &resp) {
+                    self.cache.put(k, r);
+                }
                 resp.or_else(|| Self::servfail(pkt))
             }
         }

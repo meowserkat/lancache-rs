@@ -104,6 +104,23 @@ listen = "127.0.0.1:{stats}"
     );
     assert!(page.text().await.unwrap().contains("lancache-rs"));
 
+    // The dashboard's data.
+    for (path, want) in [
+        ("api/series?seconds=60", "["),
+        ("api/requests", "["),
+        ("api/system", "\"cache_ip\": \"10.1.2.3\""),
+    ] {
+        let body = client
+            .get(format!("http://127.0.0.1:{stats}/{path}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(body.contains(want), "{path}: {body}");
+    }
+
     tx.send(()).unwrap();
     run.await.unwrap().unwrap();
 }

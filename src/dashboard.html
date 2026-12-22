@@ -1,84 +1,575 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>lancache-rs</title>
+<title>lancache-rs admin</title>
 <style>
-  :root { color-scheme: light dark; --fg:#1b1f24; --muted:#5b6470; --bg:#f6f7f9; --card:#fff; --line:#e2e5ea; --accent:#2563eb; }
-  @media (prefers-color-scheme: dark) { :root { --fg:#e6e8eb; --muted:#9aa3ad; --bg:#0f1216; --card:#171b21; --line:#262c34; --accent:#60a5fa; } }
-  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
-  main { max-width:960px; margin:0 auto; padding:24px 16px; }
-  h1 { font-size:20px; margin:0 0 4px; }
-  .sub { color:var(--muted); margin-bottom:20px; }
-  .tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin-bottom:20px; }
-  .tile { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
-  .tile .label { color:var(--muted); font-size:13px; }
-  .tile .value { font-size:24px; font-weight:600; margin-top:4px; font-variant-numeric:tabular-nums; }
-  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-  th, td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
-  th { color:var(--muted); font-weight:500; font-size:13px; }
-  td.num, th.num { text-align:right; }
-  tr:last-child td { border-bottom:none; }
-  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; min-width:80px; }
-  .bar > div { height:100%; background:var(--accent); }
-  .err { color:#dc2626; }
+:root {
+  --bg: #121417; --panel: #1f2328; --panel2: #262b31; --line: #30363d;
+  --text: #e6edf3; --muted: #8b949e; --faint: #6e7681;
+  --cache: #338ced; --internet: #e76624; --other: #00a888;
+  --good: #3fb950; --bad: #f85149;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text);
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: inherit; }
+.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 14px;
+  height: 46px; padding: 0 16px; background: #0d0f12; border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; font-size: 15px; letter-spacing: .3px; }
+.brand span { color: var(--cache); }
+.host { color: var(--muted); }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; font: inherit; }
+.pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.pill.paused .dot { background: var(--muted); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.seg button { font: inherit; color: var(--muted); background: var(--panel); border: 0; padding: 4px 10px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button.on { color: var(--text); background: var(--panel2); }
+.layout { display: grid; grid-template-columns: 190px 1fr; min-height: calc(100vh - 46px); }
+nav { position: sticky; top: 46px; align-self: start; height: calc(100vh - 46px); overflow: auto;
+  padding: 14px 8px; border-right: 1px solid var(--line); background: #15181c; }
+nav a { display: block; padding: 6px 10px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+nav a:hover { background: var(--panel); color: var(--text); }
+nav a.on { background: var(--panel2); color: var(--text); box-shadow: inset 2px 0 0 var(--cache); }
+nav .grp { margin: 14px 10px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--faint); }
+main { padding: 16px 20px 60px; min-width: 0; }
+section { margin-bottom: 26px; scroll-margin-top: 60px; }
+h2 { font-size: 16px; margin: 0 0 4px; }
+.sub { color: var(--muted); margin: 0 0 12px; max-width: 900px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.gauges { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.gauge { text-align: center; }
+.gauge svg { width: 150px; height: 118px; display: block; margin: 0 auto; }
+.gauge .v { font-size: 22px; font-weight: 600; fill: var(--text); }
+.gauge .u { font-size: 11px; fill: var(--muted); }
+.gauge .t { color: var(--muted); margin-top: -4px; }
+.gauge .t b { color: var(--text); font-weight: 600; }
+.chartcard { display: grid; grid-template-columns: 1fr 270px; gap: 12px; }
+.chartcard.single { grid-template-columns: 1fr; }
+.chead { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.chead h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.chead .unit { color: var(--muted); font-size: 12px; }
+.chead .spacer { flex: 1; }
+.linkbtn { background: none; border: 0; color: var(--muted); cursor: pointer; font: inherit; text-decoration: underline dotted; }
+.plot { position: relative; height: 260px; }
+.plot.small { height: 170px; }
+.plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.tip { position: absolute; pointer-events: none; display: none; z-index: 3; min-width: 190px;
+  background: #0d0f12; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; font-size: 12px;
+  box-shadow: 0 6px 18px rgba(0,0,0,.4); }
+.tip .tt { color: var(--muted); margin-bottom: 4px; }
+.tip .row { display: flex; align-items: center; gap: 8px; }
+.tip .row .n { flex: 1; color: var(--muted); }
+.sw { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.legend { width: 100%; border-collapse: collapse; font-size: 12px; }
+.legend th { color: var(--faint); font-weight: 500; text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.legend th:first-child { text-align: left; }
+.legend td { padding: 6px; text-align: right; font-variant-numeric: tabular-nums; border-bottom: 1px solid #2a2f36; }
+.legend td:first-child { text-align: left; }
+.legend .nm { display: flex; align-items: center; gap: 7px; }
+.legend tr.off td { opacity: .4; }
+.legend tbody tr { cursor: pointer; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 12px; }
+.tile .k { color: var(--muted); font-size: 12px; }
+.tile .n { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .d { color: var(--faint); font-size: 11px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+table.data { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+table.data th { text-align: left; color: var(--faint); font-weight: 500; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+table.data td { padding: 6px 8px; border-bottom: 1px solid #2a2f36; vertical-align: middle; }
+table.data td.r, table.data th.r { text-align: right; }
+.bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--panel2); min-width: 120px; gap: 2px; }
+.bar i { display: block; height: 100%; }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; border: 1px solid; }
+.b-HIT { color: #8cc4ff; border-color: #2c5d8f; }
+.b-MISS { color: #ffb48a; border-color: #8a4420; }
+.b-BYPASS { color: #6fe0c6; border-color: #116b59; }
+.b-other { color: var(--muted); border-color: var(--line); }
+.url { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; }
+.kv div:nth-child(odd) { color: var(--muted); }
+.ok { color: var(--good); } .no { color: var(--muted); }
+.scroll { max-height: 420px; overflow: auto; }
+.empty { color: var(--faint); padding: 14px 8px; }
+.err { display: none; margin-bottom: 12px; padding: 8px 12px; border: 1px solid #6e2b2b; background: #2a1517; border-radius: 6px; }
+@media (max-width: 900px) {
+  .layout { grid-template-columns: 1fr; } nav { display: none; }
+  .chartcard, .grid2 { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
-<main>
-  <h1>lancache-rs</h1>
-  <div class="sub" id="sub">Loading…</div>
-  <div class="tiles">
-    <div class="tile"><div class="label">Served from cache</div><div class="value" id="hit">–</div></div>
-    <div class="tile"><div class="label">Downloaded from internet</div><div class="value" id="miss">–</div></div>
-    <div class="tile"><div class="label">Cache hit rate</div><div class="value" id="ratio">–</div></div>
-    <div class="tile"><div class="label">Cache size on disk</div><div class="value" id="size">–</div></div>
-    <div class="tile"><div class="label">DNS answers to cache</div><div class="value" id="dns">–</div></div>
-    <div class="tile"><div class="label">HTTP requests</div><div class="value" id="req">–</div></div>
+<header class="top">
+  <div class="brand">lan<span>cache</span>-rs</div>
+  <div class="host" id="host"></div>
+  <div class="spacer"></div>
+  <div class="seg" id="units" title="Units for transfer rates">
+    <button data-u="bits" class="on">Mbit/s</button><button data-u="bytes">MB/s</button>
   </div>
-  <table>
-    <thead><tr><th>Service</th><th class="num">From cache</th><th class="num">From internet</th><th>Hit rate</th></tr></thead>
-    <tbody id="rows"><tr><td colspan="4">No downloads yet.</td></tr></tbody>
-  </table>
-</main>
+  <div class="seg" id="window" title="Time shown in the charts">
+    <button data-s="300" class="on">5 min</button><button data-s="900">15 min</button><button data-s="3600">1 hour</button>
+  </div>
+  <button class="pill" id="live" title="Pause or resume live updates"><span class="dot"></span><span id="livetxt">Live</span></button>
+</header>
+<div class="layout">
+  <nav id="nav">
+    <div class="grp">lancache</div>
+    <a href="#overview">Overview</a>
+    <a href="#traffic">Traffic</a>
+    <a href="#internet">From the internet</a>
+    <a href="#services">Services</a>
+    <a href="#requests">Requests</a>
+    <a href="#dns">DNS</a>
+    <a href="#system">System</a>
+  </nav>
+  <main>
+    <div class="err" id="err">Can't reach the cache. Is lancache still running?</div>
+
+    <section id="overview">
+      <h2>Overview</h2>
+      <p class="sub">Live view of this cache. Traffic <b>from cache</b> is served from this machine's disk at LAN speed. Traffic <b>from internet</b> is what the cache had to download.</p>
+      <div class="gauges">
+        <div class="card gauge" id="g-cache"></div>
+        <div class="card gauge" id="g-internet"></div>
+        <div class="card gauge" id="g-ratio"></div>
+        <div class="card gauge" id="g-disk"></div>
+      </div>
+      <div class="tiles">
+        <div class="card tile"><div class="k">Served from cache</div><div class="n" id="t-hit">-</div><div class="d">since start</div></div>
+        <div class="card tile"><div class="k">Pulled from internet</div><div class="n" id="t-miss">-</div><div class="d">since start, all kinds</div></div>
+        <div class="card tile"><div class="k">Active downloads</div><div class="n" id="t-active">-</div><div class="d">HTTP requests in progress</div></div>
+        <div class="card tile"><div class="k">HTTP requests</div><div class="n" id="t-req">-</div><div class="d" id="t-reqrate">-</div></div>
+        <div class="card tile"><div class="k">Uptime</div><div class="n" id="t-up">-</div><div class="d" id="t-ver"></div></div>
+      </div>
+    </section>
+
+    <section id="traffic">
+      <h2>Traffic</h2>
+      <p class="sub">From cache above the line, from internet below it. Hover for exact values; click a legend row to hide a series.</p>
+      <div class="card chartcard">
+        <div>
+          <div class="chead"><h3>Cache vs internet</h3><span class="unit" id="u-traffic"></span><span class="spacer"></span><button class="linkbtn" data-table="traffic">Show as table</button></div>
+          <div class="plot" id="c-traffic"></div>
+          <div class="scroll" id="tbl-traffic" hidden></div>
+        </div>
+        <div id="lg-traffic"></div>
+      </div>
+    </section>
+
+    <section id="internet">
+      <h2>From the internet</h2>
+      <p class="sub"><b>Cache misses</b> are downloads being stored as they arrive, so the next PC gets them from cache. <b>Not cacheable</b> is HTTPS (logins, store pages, launcher updates) and HTTP that lancache never stores.</p>
+      <div class="card chartcard">
+        <div>
+          <div class="chead"><h3>Internet traffic by kind</h3><span class="unit" id="u-internet"></span></div>
+          <div class="plot small" id="c-internet"></div>
+        </div>
+        <div id="lg-internet"></div>
+      </div>
+    </section>
+
+    <section id="services">
+      <h2>Services</h2>
+      <p class="sub">Each game service since the cache started. The bar shows the share served from cache (blue) and from internet (orange).</p>
+      <div class="card"><table class="data" id="svc"></table></div>
+    </section>
+
+    <section id="requests">
+      <h2>Requests</h2>
+      <div class="card chartcard">
+        <div>
+          <div class="chead"><h3>HTTP requests</h3><span class="unit">requests/s</span></div>
+          <div class="plot small" id="c-requests"></div>
+        </div>
+        <div id="lg-requests"></div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="chead"><h3>Recent requests</h3><span class="unit">newest first, last 200</span></div>
+        <div class="scroll"><table class="data" id="recent"></table></div>
+      </div>
+    </section>
+
+    <section id="dns">
+      <h2>DNS</h2>
+      <p class="sub"><b>Pointed at cache</b> are game download names answered with this cache's IP. Everything else goes to the upstream DNS servers; repeat lookups are answered from memory until their TTL runs out.</p>
+      <div class="card chartcard">
+        <div>
+          <div class="chead"><h3>DNS answers</h3><span class="unit">queries/s</span></div>
+          <div class="plot small" id="c-dns"></div>
+        </div>
+        <div id="lg-dns"></div>
+      </div>
+    </section>
+
+    <section id="system">
+      <h2>System</h2>
+      <div class="grid2">
+        <div class="card"><div class="kv" id="sys"></div></div>
+        <div class="card"><div class="kv" id="sys2"></div></div>
+      </div>
+    </section>
+  </main>
+</div>
 <script>
-function bytes(n) {
-  const u = ["B","KiB","MiB","GiB","TiB"]; let i = 0;
-  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
-  return (i ? n.toFixed(1) : n) + " " + u[i];
+"use strict";
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const C = { cache: css("--cache"), internet: css("--internet"), other: css("--other"),
+  line: css("--line"), muted: css("--muted"), faint: css("--faint"), text: css("--text"), panel: css("--panel") };
+
+let units = localStorage.getItem("lc-units") || "bits";
+let windowSecs = +(localStorage.getItem("lc-window") || 300);
+let live = true;
+let series = [];
+let snap = null, sys = null;
+
+// ---------- formatting ----------
+function fmtBytes(n) {
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"]; let i = 0;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return (i ? n.toFixed(n < 10 ? 2 : n < 100 ? 1 : 0) : n.toFixed(0)) + " " + u[i];
 }
-function pct(h, m) { return h + m ? Math.round(100 * h / (h + m)) : 0; }
-function cell(text, cls) { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; return td; }
-async function refresh() {
-  try {
-    const s = await (await fetch("api/stats", { cache: "no-store" })).json();
-    document.getElementById("sub").textContent = "Version " + s.version + " · updates every 5 seconds";
-    document.getElementById("hit").textContent = bytes(s.hit_bytes);
-    document.getElementById("miss").textContent = bytes(s.miss_bytes);
-    document.getElementById("ratio").textContent = Math.round(s.hit_ratio * 100) + "%";
-    document.getElementById("size").textContent = bytes(s.cache_size_bytes);
-    document.getElementById("dns").textContent = s.dns_cached_answers.toLocaleString();
-    document.getElementById("req").textContent = s.http_requests.toLocaleString();
-    const rows = document.getElementById("rows");
-    const names = Object.keys(s.services);
-    rows.replaceChildren();
-    if (!names.length) { const tr = document.createElement("tr"); tr.appendChild(cell("No downloads yet.")).colSpan = 4; rows.appendChild(tr); }
-    for (const name of names) {
-      const v = s.services[name], p = pct(v.hit_bytes, v.miss_bytes);
-      const tr = document.createElement("tr");
-      tr.append(cell(name), cell(bytes(v.hit_bytes), "num"), cell(bytes(v.miss_bytes), "num"));
-      const td = document.createElement("td"), bar = document.createElement("div"), fill = document.createElement("div");
-      bar.className = "bar"; fill.style.width = p + "%"; bar.appendChild(fill);
-      td.append(bar); td.title = p + "%"; tr.appendChild(td); rows.appendChild(tr);
-    }
-  } catch (e) {
-    const sub = document.getElementById("sub"); sub.textContent = "Can't reach lancache: " + e.message; sub.className = "sub err";
-    return;
+function rateScale(bytesPerSec) { return units === "bits" ? bytesPerSec * 8 / 1e6 : bytesPerSec / 1e6; }
+function rateUnit() { return units === "bits" ? "Mbit/s" : "MB/s"; }
+function fmtNum(v) {
+  const a = Math.abs(v);
+  return a >= 100 ? v.toFixed(0) : a >= 10 ? v.toFixed(1) : a >= 1 ? v.toFixed(2) : a === 0 ? "0" : v.toFixed(2);
+}
+function fmtRate(bps) { return fmtNum(rateScale(bps)) + " " + rateUnit(); }
+function fmtDur(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+}
+function clock(t) { return new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+// ---------- gauges ----------
+function gauge(el, { title, value, max, text, unit, color, sub }) {
+  const frac = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0;
+  const r = 52, cx = 75, cy = 66, a0 = Math.PI * 0.75, sweep = Math.PI * 1.5;
+  const pt = (a) => [cx + r * Math.cos(a), cy + r * Math.sin(a)];
+  const arc = (from, to) => {
+    const [x0, y0] = pt(from), [x1, y1] = pt(to);
+    return `M${x0.toFixed(2)} ${y0.toFixed(2)} A${r} ${r} 0 ${to - from > Math.PI ? 1 : 0} 1 ${x1.toFixed(2)} ${y1.toFixed(2)}`;
+  };
+  const fg = frac > 0.002 ? `<path d="${arc(a0, a0 + sweep * frac)}" stroke="${color}" stroke-width="10" fill="none" stroke-linecap="round"/>` : "";
+  el.innerHTML = `<svg viewBox="0 0 150 118" role="img" aria-label="${esc(title)}: ${esc(text)} ${esc(unit)}">
+      <path d="${arc(a0, a0 + sweep)}" stroke="${C.line}" stroke-width="10" fill="none" stroke-linecap="round"/>${fg}
+      <text x="75" y="70" text-anchor="middle" class="v">${esc(text)}</text>
+      <text x="75" y="88" text-anchor="middle" class="u">${esc(unit)}</text></svg>
+    <div class="t"><b>${esc(title)}</b>${sub ? "<br>" + esc(sub) : ""}</div>`;
+}
+
+// ---------- charts ----------
+// A chart has series {name, color, get(sample)->number, sign(+1 up / -1 down), fmt}
+class Chart {
+  constructor(id, legendId, defs, opts = {}) {
+    this.box = $(id); this.legend = legendId ? $(legendId) : null; this.defs = defs; this.opts = opts;
+    this.hidden = new Set(); this.hover = null;
+    this.canvas = document.createElement("canvas"); this.box.appendChild(this.canvas);
+    this.tip = document.createElement("div"); this.tip.className = "tip"; this.box.appendChild(this.tip);
+    this.canvas.addEventListener("mousemove", (e) => { const r = this.canvas.getBoundingClientRect(); this.hover = e.clientX - r.left; this.draw(); });
+    this.canvas.addEventListener("mouseleave", () => { this.hover = null; this.draw(); });
+    new ResizeObserver(() => this.draw()).observe(this.box);
   }
-  document.getElementById("sub").className = "sub";
+  visible() { return this.defs.filter((d) => !this.hidden.has(d.name)); }
+  setData(data) { this.data = data; this.draw(); this.drawLegend(); }
+  // Average samples into at most one bucket per pixel column.
+  buckets(w) {
+    const data = this.data || [];
+    const now = data.length ? data[data.length - 1].t : Math.floor(Date.now() / 1000);
+    const t0 = now - windowSecs + 1;
+    const n = Math.max(1, Math.min(windowSecs, Math.floor(w)));
+    const per = windowSecs / n;
+    const out = [];
+    for (let i = 0; i < n; i++) out.push({ t: t0 + Math.floor(i * per), sums: this.defs.map(() => 0), c: 0 });
+    for (const s of data) {
+      const i = Math.floor((s.t - t0) / per);
+      if (i < 0 || i >= n) continue;
+      const b = out[i]; b.c++;
+      this.defs.forEach((d, k) => { b.sums[k] += d.get(s); });
+    }
+    return { out, t0, now };
+  }
+  draw() {
+    const cv = this.canvas, dpr = window.devicePixelRatio || 1;
+    const W = this.box.clientWidth, H = this.box.clientHeight;
+    if (!W || !H) return;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+    const g = cv.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    const padL = 56, padR = 8, padT = 8, padB = 22, pw = W - padL - padR, ph = H - padT - padB;
+    const { out, t0, now } = this.buckets(pw);
+    const vis = this.defs.map((d) => !this.hidden.has(d.name));
+    const val = (b, k) => (b.c ? b.sums[k] / b.c : null);
+    const mirrored = this.defs.some((d) => d.sign < 0);
+    let up = 0, down = 0;
+    for (const b of out) {
+      let su = 0, sd = 0;
+      this.defs.forEach((d, k) => {
+        if (!vis[k]) return; const v = val(b, k); if (v == null) return;
+        const x = this.opts.stack ? (d.sign < 0 ? (sd += v) : (su += v)) : v;
+        if (d.sign < 0) down = Math.max(down, x); else up = Math.max(up, x);
+      });
+    }
+    const scale = this.defs[0].scale || ((v) => v);
+    up = niceMax(scale(up)); down = mirrored ? niceMax(scale(down)) : 0;
+    if (mirrored) { const m = Math.max(up, down); up = m; down = m; }
+    const total = up + down;
+    const zeroY = padT + ph * (up / total);
+    const y = (v) => zeroY - (v / total) * ph;
+    const x = (i) => padL + (i + 0.5) * (pw / out.length);
+    // grid + y labels
+    g.font = "11px system-ui, sans-serif"; g.textBaseline = "middle"; g.textAlign = "right";
+    const ticks = mirrored ? [up, up / 2, 0, -down / 2, -down] : [up, up * 0.75, up / 2, up / 4, 0];
+    for (const tv of ticks) {
+      const yy = Math.round(y(tv)) + 0.5;
+      g.strokeStyle = tv === 0 ? "#454c55" : "#2a2f36"; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(padL, yy); g.lineTo(W - padR, yy); g.stroke();
+      g.fillStyle = C.faint; g.fillText(fmtNum(Math.abs(tv)), padL - 6, yy);
+    }
+    // x labels
+    g.textAlign = "center"; g.textBaseline = "top";
+    const step = windowSecs <= 300 ? 60 : windowSecs <= 900 ? 180 : 600;
+    for (let t = Math.ceil(t0 / step) * step; t <= now; t += step) {
+      const xx = padL + ((t - t0) / windowSecs) * pw;
+      if (xx < padL + 24 || xx > W - padR - 30) continue;
+      g.fillStyle = C.faint; g.fillText(new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), xx, H - padB + 6);
+    }
+    // series: areas (10% fill) + 2px lines; stacked when asked
+    const base = out.map(() => ({ up: 0, down: 0 }));
+    this.defs.forEach((d, k) => {
+      if (!vis[k]) return;
+      const pts = [];
+      out.forEach((b, i) => {
+        const v = val(b, k); if (v == null) { pts.push(null); return; }
+        const sv = scale(v) * (d.sign < 0 ? -1 : 1);
+        const from = this.opts.stack ? (d.sign < 0 ? base[i].down : base[i].up) : 0;
+        const to = from + sv;
+        if (this.opts.stack) { if (d.sign < 0) base[i].down = to; else base[i].up = to; }
+        pts.push([x(i), y(to), y(from)]);
+      });
+      // runs of known points
+      let run = [];
+      const flush = () => {
+        if (run.length) {
+          g.beginPath(); run.forEach((p, j) => (j ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])));
+          for (let j = run.length - 1; j >= 0; j--) g.lineTo(run[j][0], run[j][2]);
+          g.closePath(); g.fillStyle = d.color + (this.opts.stack ? "55" : "2e"); g.fill();
+          g.beginPath(); run.forEach((p, j) => (j ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])));
+          g.strokeStyle = d.color; g.lineWidth = 2; g.lineJoin = "round"; g.stroke();
+        }
+        run = [];
+      };
+      pts.forEach((p) => (p ? run.push(p) : flush())); flush();
+    });
+    // crosshair + tooltip
+    this.tip.style.display = "none";
+    if (this.hover != null && this.hover >= padL && this.hover <= W - padR) {
+      const i = Math.max(0, Math.min(out.length - 1, Math.floor((this.hover - padL) / (pw / out.length))));
+      const b = out[i], xx = Math.round(x(i)) + 0.5;
+      g.strokeStyle = "#6e7681"; g.lineWidth = 1; g.setLineDash([3, 3]);
+      g.beginPath(); g.moveTo(xx, padT); g.lineTo(xx, padT + ph); g.stroke(); g.setLineDash([]);
+      let rows = "";
+      this.defs.forEach((d, k) => {
+        if (!vis[k]) return; const v = val(b, k);
+        if (v != null) { g.fillStyle = d.color; g.strokeStyle = C.panel; g.lineWidth = 2; g.beginPath(); g.arc(xx, y(scale(v) * (d.sign < 0 ? -1 : 1)), 4, 0, 7); g.fill(); g.stroke(); }
+        rows += `<div class="row"><span class="sw" style="background:${d.color}"></span><span class="n">${esc(d.name)}</span><b>${v == null ? "-" : esc(d.fmt(v))}</b></div>`;
+      });
+      this.tip.innerHTML = `<div class="tt">${clock(b.t)}</div>${rows}`;
+      this.tip.style.display = "block";
+      const tw = this.tip.offsetWidth;
+      this.tip.style.left = (xx + 14 + tw > W ? xx - 14 - tw : xx + 14) + "px";
+      this.tip.style.top = padT + 4 + "px";
+    }
+  }
+  drawLegend() {
+    if (!this.legend) return;
+    const data = this.data || [];
+    const now = data.length ? data[data.length - 1].t : 0;
+    const win = data.filter((s) => s.t > now - windowSecs);
+    let html = `<table class="legend"><thead><tr><th>Name</th><th>Last</th><th>Mean</th><th>Max</th></tr></thead><tbody>`;
+    this.defs.forEach((d) => {
+      const vals = win.map(d.get);
+      const last = vals.length ? vals[vals.length - 1] : 0;
+      const mean = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+      const max = vals.length ? Math.max(...vals) : 0;
+      html += `<tr data-n="${esc(d.name)}" class="${this.hidden.has(d.name) ? "off" : ""}" title="Click to show or hide">
+        <td><span class="nm"><span class="sw" style="background:${d.color}"></span>${esc(d.name)}</span></td>
+        <td>${esc(d.fmtShort(last))}</td><td>${esc(d.fmtShort(mean))}</td><td>${esc(d.fmtShort(max))}</td></tr>`;
+    });
+    html += `</tbody></table>`;
+    if (this.opts.note) html += `<p class="sub" style="margin-top:10px">${this.opts.note()}</p>`;
+    this.legend.innerHTML = html;
+    this.legend.querySelectorAll("tbody tr").forEach((tr) => tr.addEventListener("click", () => {
+      const n = tr.dataset.n; this.hidden.has(n) ? this.hidden.delete(n) : this.hidden.add(n);
+      this.draw(); this.drawLegend();
+    }));
+  }
 }
-refresh(); setInterval(refresh, 5000);
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v))), m = v / p;
+  for (const step of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m <= step) return step * p;
+  return 10 * p;
+}
+
+const rateDef = (name, color, key, sign = 1) => ({
+  name, color, sign, get: (s) => (typeof key === "function" ? key(s) : s[key]),
+  scale: rateScale, fmt: fmtRate, fmtShort: (v) => fmtNum(rateScale(v)),
+});
+const countDef = (name, color, key) => ({
+  name, color, sign: 1, get: (s) => s[key], fmt: (v) => fmtNum(v) + "/s", fmtShort: (v) => fmtNum(v),
+});
+
+const traffic = new Chart("c-traffic", "lg-traffic", [
+  rateDef("From cache", C.cache, "cache_bytes", 1),
+  rateDef("From internet", C.internet, "internet_bytes", -1),
+], { note: () => {
+  const w = series.filter((s) => s.t > (series.at(-1)?.t || 0) - windowSecs);
+  const c = w.reduce((a, s) => a + s.cache_bytes, 0), i = w.reduce((a, s) => a + s.internet_bytes, 0);
+  return `In this window: <b>${fmtBytes(c)}</b> from cache, <b>${fmtBytes(i)}</b> from internet.`;
+} });
+const internet = new Chart("c-internet", "lg-internet", [
+  rateDef("Cache misses", C.internet, (s) => Math.max(0, s.internet_bytes - s.bypass_bytes - s.https_bytes)),
+  rateDef("Not cacheable", C.other, (s) => s.bypass_bytes + s.https_bytes),
+], {});
+const requests = new Chart("c-requests", "lg-requests", [countDef("Requests", C.cache, "requests")]);
+const dns = new Chart("c-dns", "lg-dns", [
+  countDef("Pointed at cache", C.cache, "dns_cached"),
+  countDef("Forwarded upstream", C.internet, "dns_forwarded"),
+  countDef("From DNS memory", C.other, "dns_cache_hits"),
+]);
+const charts = [traffic, internet, requests, dns];
+
+// ---------- table view for the traffic chart ----------
+let tableOpen = false;
+document.querySelector('[data-table="traffic"]').addEventListener("click", (e) => {
+  tableOpen = !tableOpen; $("tbl-traffic").hidden = !tableOpen; $("c-traffic").hidden = tableOpen;
+  e.target.textContent = tableOpen ? "Show as chart" : "Show as table"; renderTrafficTable();
+  if (!tableOpen) traffic.draw();
+});
+function renderTrafficTable() {
+  if (!tableOpen) return;
+  const rows = series.slice(-120).reverse().map((s) =>
+    `<tr><td>${clock(s.t)}</td><td class="r">${fmtRate(s.cache_bytes)}</td><td class="r">${fmtRate(s.internet_bytes)}</td></tr>`).join("");
+  $("tbl-traffic").innerHTML = `<table class="data"><thead><tr><th>Time</th><th class="r">From cache</th><th class="r">From internet</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+// ---------- panels ----------
+function avg(key, secs) {
+  const w = series.slice(-secs); if (!w.length) return 0;
+  return w.reduce((a, s) => a + (typeof key === "function" ? key(s) : s[key]), 0) / w.length;
+}
+function renderOverview() {
+  if (!snap) return;
+  const cacheNow = avg("cache_bytes", 3), netNow = avg("internet_bytes", 3);
+  const peak = Math.max(1, ...series.map((s) => Math.max(s.cache_bytes, s.internet_bytes)));
+  gauge($("g-cache"), { title: "From cache", value: cacheNow, max: peak, text: fmtNum(rateScale(cacheNow)), unit: rateUnit(), color: C.cache, sub: "peak " + fmtRate(peak) });
+  gauge($("g-internet"), { title: "From internet", value: netNow, max: peak, text: fmtNum(rateScale(netNow)), unit: rateUnit(), color: C.internet, sub: "same scale as cache" });
+  const total = snap.hit_bytes + snap.miss_bytes;
+  gauge($("g-ratio"), { title: "Cache hit ratio", value: snap.hit_ratio, max: 1, text: total ? (snap.hit_ratio * 100).toFixed(1) : "-", unit: "%", color: C.cache, sub: "by bytes, since start" });
+  if (sys) {
+    const max = sys.cache_max_bytes, used = snap.cache_size_bytes;
+    gauge($("g-disk"), { title: "Cache disk used", value: used, max, text: fmtBytes(used).split(" ")[0], unit: fmtBytes(used).split(" ")[1] + " of " + fmtBytes(max), color: C.other,
+      sub: sys.disk_free_bytes != null ? fmtBytes(sys.disk_free_bytes) + " free on disk" : "" });
+  }
+  $("t-hit").textContent = fmtBytes(snap.hit_bytes);
+  $("t-miss").textContent = fmtBytes(snap.miss_bytes + snap.bypass_bytes + snap.https_bytes);
+  $("t-active").textContent = snap.active_requests;
+  $("t-req").textContent = snap.http_requests.toLocaleString();
+  $("t-reqrate").textContent = fmtNum(avg("requests", 10)) + " per second now";
+  $("t-up").textContent = fmtDur(snap.uptime_secs);
+  $("t-ver").textContent = "version " + snap.version;
+  $("u-traffic").textContent = rateUnit(); $("u-internet").textContent = rateUnit();
+}
+function renderServices() {
+  if (!snap) return;
+  const rows = Object.entries(snap.services).map(([n, s]) => ({ n, ...s, total: s.hit_bytes + s.miss_bytes }))
+    .sort((a, b) => b.total - a.total);
+  if (!rows.length) { $("svc").innerHTML = `<tr><td class="empty">No game downloads yet. Start a download on a PC that uses this cache for DNS.</td></tr>`; return; }
+  $("svc").innerHTML = `<thead><tr><th>Service</th><th class="r">From cache</th><th class="r">From internet</th><th class="r">Hit ratio</th><th>Split</th><th class="r">Requests</th></tr></thead><tbody>` +
+    rows.map((s) => {
+      const hp = s.total ? (s.hit_bytes / s.total) * 100 : 0;
+      return `<tr><td>${esc(s.n)}</td><td class="r">${fmtBytes(s.hit_bytes)}</td><td class="r">${fmtBytes(s.miss_bytes)}</td><td class="r">${s.total ? hp.toFixed(1) + "%" : "-"}</td>
+        <td><div class="bar" title="${hp.toFixed(1)}% from cache">${hp > 0 ? `<i style="width:${hp}%;background:${C.cache}"></i>` : ""}${hp < 100 ? `<i style="flex:1;background:${C.internet}"></i>` : ""}</div></td><td class="r">${s.requests.toLocaleString()}</td></tr>`;
+    }).join("") + "</tbody>";
+}
+function renderRecent(list) {
+  if (!list.length) { $("recent").innerHTML = `<tr><td class="empty">No requests yet.</td></tr>`; return; }
+  $("recent").innerHTML = `<thead><tr><th>Time</th><th>Client</th><th>Service</th><th>Status</th><th>Cache</th><th class="r">Size</th><th class="r">Time</th><th>URL</th></tr></thead><tbody>` +
+    list.map((r) => {
+      const b = ["HIT", "MISS", "BYPASS"].includes(r.cache) ? r.cache : "other";
+      return `<tr><td>${clock(r.t)}</td><td>${esc(r.client)}</td><td>${esc(r.service)}</td><td>${r.status}</td>
+        <td><span class="badge b-${b}">${esc(r.cache)}</span></td><td class="r">${fmtBytes(r.bytes)}</td><td class="r">${r.ms} ms</td>
+        <td class="url" title="${esc(r.method + " http://" + r.host + r.path)}">${esc(r.method)} ${esc(r.host)}${esc(r.path)}</td></tr>`;
+    }).join("") + "</tbody>";
+}
+function renderSystem() {
+  if (!sys || !snap) return;
+  $("host").textContent = sys.hostname + " · " + sys.cache_ip;
+  const yes = (b) => b ? `<span class="ok">● on</span>` : `<span class="no">○ off</span>`;
+  $("sys").innerHTML = [
+    ["Cache IP (DNS answer)", esc(sys.cache_ip)], ["Listening on", esc(sys.listen_ip)],
+    ["Upstream DNS", esc(sys.upstream_dns.join(", "))], ["DNS server (port 53)", yes(sys.dns)],
+    ["HTTP cache (port 80)", yes(sys.http)], ["HTTPS pass-through (port 443)", yes(sys.https_passthrough)],
+    ["Hostname", esc(sys.hostname)], ["OS", esc(sys.os)], ["Version", esc(sys.version)],
+  ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  $("sys2").innerHTML = [
+    ["Cache folder", esc(sys.cache_dir)], ["Cache size", `${fmtBytes(snap.cache_size_bytes)} of ${fmtBytes(sys.cache_max_bytes)}`],
+    ["Free disk", sys.disk_free_bytes != null ? fmtBytes(sys.disk_free_bytes) + ` (keeps at least ${fmtBytes(sys.cache_min_free_bytes)})` : "-"],
+    ["Slice size", (sys.slice_size_bytes / 1048576) + " MiB (like lancache's nginx slice 1m)"], ["Services cached", `${sys.services.length} (${esc(sys.services.join(", "))})`],
+    ["Hostnames known", sys.hostnames.toLocaleString()],
+    ["DNS answers", `${snap.dns_cached_answers.toLocaleString()} pointed at cache, ${snap.dns_forwarded.toLocaleString()} forwarded, ${snap.dns_cache_hits.toLocaleString()} from memory`],
+    ["HTTPS connections", snap.https_connections.toLocaleString()],
+  ].map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+}
+
+// ---------- polling ----------
+async function getJSON(u) { const r = await fetch(u, { cache: "no-store" }); if (!r.ok) throw new Error(r.status); return r.json(); }
+let tick = 0;
+async function refresh() {
+  if (!live) return;
+  try {
+    const want = series.length ? 5 : windowSecs;
+    const [s, st, rq] = await Promise.all([getJSON("api/series?seconds=" + Math.max(want, 5)), getJSON("api/stats"), getJSON("api/requests")]);
+    if (!series.length || want === windowSecs) series = s;
+    else { const last = series.at(-1).t; for (const x of s) if (x.t > last) series.push(x); }
+    if (series.length > 3600) series = series.slice(-3600);
+    snap = st;
+    if (tick++ % 15 === 0 || !sys) sys = await getJSON("api/system");
+    $("err").style.display = "none";
+    charts.forEach((c) => c.setData(series));
+    renderOverview(); renderServices(); renderRecent(rq); renderSystem(); renderTrafficTable();
+  } catch (e) { $("err").style.display = "block"; }
+}
+async function reload() { series = []; await refresh(); }
+
+// ---------- controls ----------
+function setSeg(id, attr, val) { document.querySelectorAll(`#${id} button`).forEach((b) => b.classList.toggle("on", b.dataset[attr] == val)); }
+setSeg("units", "u", units); setSeg("window", "s", windowSecs);
+$("units").addEventListener("click", (e) => {
+  const u = e.target.dataset.u; if (!u) return; units = u; localStorage.setItem("lc-units", u); setSeg("units", "u", u);
+  charts.forEach((c) => c.setData(series)); renderOverview(); renderTrafficTable();
+});
+$("window").addEventListener("click", (e) => {
+  const s = +e.target.dataset.s; if (!s) return; windowSecs = s; localStorage.setItem("lc-window", s); setSeg("window", "s", s); reload();
+});
+$("live").addEventListener("click", () => {
+  live = !live; $("live").classList.toggle("paused", !live); $("livetxt").textContent = live ? "Live" : "Paused"; if (live) reload();
+});
+// highlight the section in view
+const links = [...document.querySelectorAll("nav a")];
+const io = new IntersectionObserver((es) => es.forEach((e) => {
+  if (e.isIntersecting) links.forEach((a) => a.classList.toggle("on", a.getAttribute("href") === "#" + e.target.id));
+}), { rootMargin: "-50% 0px -45% 0px" });
+document.querySelectorAll("main section").forEach((s) => io.observe(s));
+
+reload();
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>

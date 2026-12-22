@@ -194,8 +194,31 @@ impl SniProxy {
         let _ = server.set_nodelay(true);
         let _ = client.set_nodelay(true);
         server.write_all(&buf).await?;
+        let (mut client_rd, mut client_wr) = client.into_split();
+        let (mut server_rd, mut server_wr) = server.into_split();
+        let upload = async {
+            let _ = tokio::io::copy(&mut client_rd, &mut server_wr).await;
+            let _ = server_wr.shutdown().await;
+        };
+        // Downloads are counted as they flow, so the dashboard shows HTTPS traffic live.
+        let stats = &self.stats;
+        let download = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match server_rd.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        stats.https_bytes(n as u64);
+                        if client_wr.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = client_wr.shutdown().await;
+        };
         // Resets at the end of a connection are normal; nothing to report.
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        tokio::join!(upload, download);
         Ok(())
     }
 }

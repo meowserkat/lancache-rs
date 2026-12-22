@@ -4,6 +4,7 @@ pub mod cache;
 pub mod config;
 pub mod diagnose;
 pub mod dns;
+pub mod dnscache;
 pub mod domains;
 pub mod net;
 pub mod proxy;

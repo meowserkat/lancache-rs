@@ -4,6 +4,31 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.10] - 2026-12-22
+
+### Added
+- New admin dashboard on port 9581, styled after Netdata: dark layout with a section menu,
+  Live/Paused, a 5 min / 15 min / 1 hour window and Mbit/s or MB/s.
+  - Gauges for current speed from cache and from internet, hit ratio and cache disk use.
+  - A per-second chart with traffic from cache above the line and from internet below it,
+    with hover values, a Last/Mean/Max legend and a table view.
+  - Internet traffic split into cache misses and traffic that is never cached (HTTPS and
+    bypassed HTTP), per-service table, request rate, the last 200 requests, DNS activity
+    and system details.
+- `/api/series`, `/api/requests` and `/api/system` for the dashboard.
+- HTTPS pass-through and uncached HTTP bytes are now counted as internet traffic.
+
+### Changed (speed, checked against lancache)
+- DNS answers from upstream are cached for their TTL, as bind does in lancache-dns. Repeat
+  lookups from every PC no longer go to the internet.
+- HTTP pipelining: replies to pipelined Steam requests are sent together.
+- Download metadata is kept in memory, and the last-used time is written at most every 10
+  minutes, so a cache hit no longer costs extra disk reads and writes.
+- The cache size is tracked as downloads are stored. The whole cache folder is only walked at
+  startup, every 6 hours, or when a limit is reached, instead of every minute.
+- access.log is buffered and written once a second; per-request console lines moved to debug
+  level (the Windows console is slow). access.log still has every request.
+
 ## [0.0.9] - 2026-12-21
 
 Full pass to behave like lancache.net (monolithic + lancache-dns). See

@@ -14,17 +14,19 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 use anyhow::Result;
+use serde::Serialize;
 use tokio::task::JoinSet;
 use tracing::info;
 
 use crate::cache::Cache;
+use crate::cache::now_secs;
 use crate::config::Config;
 use crate::dns::DnsServer;
 use crate::domains::{self, DomainMap};
 use crate::net::{bind_tcp, bind_udp};
 use crate::proxy::Proxy;
 use crate::sni::SniProxy;
-use crate::stats::{Stats, human_bytes};
+use crate::stats::{HISTORY_SECS, Stats, human_bytes};
 use crate::upstream::Upstream;
 
 /// Everything the running cache shares.
@@ -87,6 +89,7 @@ impl App {
                     .collect(),
                 ttl: cfg.dns.ttl,
                 stats: self.stats.clone(),
+                cache: Default::default(),
             });
             tasks.spawn(server.clone().serve_udp(udp));
             tasks.spawn(server.serve_tcp(tcp));
@@ -120,19 +123,21 @@ impl App {
             info!(%addr, "HTTPS pass-through listening");
         }
 
-        // Cache size limit: check at startup and every 10 minutes.
+        // Cache size limit and free disk space (lancache's CACHE_DISK_SIZE and MIN_FREE_DISK).
+        // The size is tracked as downloads are stored, so the disk is only walked at startup,
+        // every 6 hours, or when a limit is reached.
         {
             let cache = self.cache.clone();
-            let stats = self.stats.clone();
             let max = cfg.cache_max_size_gb.saturating_mul(1_000_000_000);
             let min_free = cfg.cache_min_free_gb.saturating_mul(1_000_000_000);
             tasks.spawn(async move {
-                // Check every minute so a filling disk is caught quickly.
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
+                let mut minutes = 0u64;
                 loop {
                     tick.tick().await;
-                    let (size, removed) = cache.evict(max, min_free).await;
-                    stats.set_cache_size(size);
+                    let full_scan = minutes.is_multiple_of(360);
+                    minutes += 1;
+                    let (size, removed) = cache.evict(max, min_free, full_scan).await;
                     if removed > 0 {
                         info!(removed, size = %human_bytes(size), "cache over its size limit or disk nearly full; removed least recently used downloads");
                     }
@@ -140,9 +145,31 @@ impl App {
             });
         }
 
+        // One sample a second for the dashboard's charts.
+        {
+            let stats = self.stats.clone();
+            let cache = self.cache.clone();
+            tasks.spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    stats.set_cache_size(cache.stored_bytes());
+                    stats.sample(now_secs());
+                }
+            });
+        }
+
         if let Some(addr) = cfg.stats_listen() {
             let listener = bind_tcp(addr, "admin page").await?;
-            tasks.spawn(serve_stats(listener, self.stats.clone()));
+            let info = Arc::new(AdminInfo {
+                stats: self.stats.clone(),
+                cfg: cfg.clone(),
+                services: self.domains.services(),
+                hostnames: self.domains.len(),
+                hostname: crate::proxy::processed_by().to_string(),
+            });
+            tasks.spawn(serve_stats(listener, info));
             info!("admin page at http://{addr}/");
         }
 
@@ -187,30 +214,100 @@ impl App {
 
 const DASHBOARD: &str = include_str!("dashboard.html");
 
-/// Admin web page: the dashboard at `/`, the JSON stats at `/api/stats`.
-async fn serve_stats(listener: TcpListener, stats: Arc<Stats>) -> Result<()> {
+/// What the admin page shows besides the counters.
+struct AdminInfo {
+    stats: Arc<Stats>,
+    cfg: Config,
+    services: Vec<String>,
+    hostnames: usize,
+    hostname: String,
+}
+
+#[derive(Serialize)]
+struct SystemInfo<'a> {
+    version: &'static str,
+    hostname: &'a str,
+    os: &'static str,
+    cache_ip: String,
+    listen_ip: String,
+    upstream_dns: Vec<String>,
+    cache_dir: String,
+    cache_size_bytes: u64,
+    cache_max_bytes: u64,
+    cache_min_free_bytes: u64,
+    disk_free_bytes: Option<u64>,
+    slice_size_bytes: u64,
+    services: &'a [String],
+    hostnames: usize,
+    dns: bool,
+    http: bool,
+    https_passthrough: bool,
+}
+
+impl AdminInfo {
+    fn system(&self) -> SystemInfo<'_> {
+        let c = &self.cfg;
+        SystemInfo {
+            version: env!("CARGO_PKG_VERSION"),
+            hostname: &self.hostname,
+            os: std::env::consts::OS,
+            cache_ip: c.cache_ip.to_string(),
+            listen_ip: c.listen_ip().to_string(),
+            upstream_dns: c.upstream_dns.iter().map(|i| i.to_string()).collect(),
+            cache_dir: c.cache_dir.display().to_string(),
+            cache_size_bytes: self.stats.cache_size(),
+            cache_max_bytes: c.cache_max_size_gb.saturating_mul(1_000_000_000),
+            cache_min_free_bytes: c.cache_min_free_gb.saturating_mul(1_000_000_000),
+            disk_free_bytes: fs4::available_space(&c.cache_dir).ok(),
+            slice_size_bytes: c.slice_size(),
+            services: &self.services,
+            hostnames: self.hostnames,
+            dns: c.dns.enabled,
+            http: c.http.enabled,
+            https_passthrough: c.https_passthrough.enabled,
+        }
+    }
+
+    fn route(&self, path: &str, query: &str) -> (u16, &'static str, Bytes) {
+        let json = |v: Vec<u8>| (200, "application/json", Bytes::from(v));
+        match path {
+            "/" | "/index.html" => (
+                200,
+                "text/html; charset=utf-8",
+                Bytes::from_static(DASHBOARD.as_bytes()),
+            ),
+            "/api/stats" => {
+                json(serde_json::to_vec_pretty(&self.stats.snapshot()).unwrap_or_default())
+            }
+            "/api/series" => {
+                let secs = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("seconds="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(300usize)
+                    .min(HISTORY_SECS);
+                json(serde_json::to_vec(&self.stats.series(secs)).unwrap_or_default())
+            }
+            "/api/requests" => {
+                json(serde_json::to_vec(&self.stats.recent_requests()).unwrap_or_default())
+            }
+            "/api/system" => json(serde_json::to_vec_pretty(&self.system()).unwrap_or_default()),
+            _ => (404, "text/plain", Bytes::from_static(b"not found\n")),
+        }
+    }
+}
+
+/// Admin web page: the dashboard at `/` and its JSON under `/api/`.
+async fn serve_stats(listener: TcpListener, info: Arc<AdminInfo>) -> Result<()> {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        let stats = stats.clone();
+        let info = info.clone();
         tokio::spawn(async move {
             let svc = service_fn(move |req: Request<Incoming>| {
-                let (status, ctype, body) = match req.uri().path() {
-                    "/" | "/index.html" => (
-                        200,
-                        "text/html; charset=utf-8",
-                        Bytes::from_static(DASHBOARD.as_bytes()),
-                    ),
-                    "/api/stats" => (
-                        200,
-                        "application/json",
-                        Bytes::from(
-                            serde_json::to_vec_pretty(&stats.snapshot()).unwrap_or_default(),
-                        ),
-                    ),
-                    _ => (404, "text/plain", Bytes::from_static(b"not found\n")),
-                };
+                let (status, ctype, body) =
+                    info.route(req.uri().path(), req.uri().query().unwrap_or(""));
                 async move {
                     Ok::<_, Infallible>(
                         Response::builder()

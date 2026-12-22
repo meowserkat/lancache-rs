@@ -45,11 +45,26 @@ impl Meta {
 
 type LockMap = HashMap<(String, u64), Weak<AsyncMutex<()>>>;
 
+/// Objects whose metadata is kept in memory. Steam stores each ~1 MiB chunk as its own
+/// download, so a busy cache sees many thousands; this saves a file read per request.
+const META_MEMORY: usize = 200_000;
+/// How often a cache hit refreshes an object's last-used time on disk. nginx's LRU is in
+/// memory; writing a timestamp on every hit would double the disk work.
+const TOUCH_EVERY: Duration = Duration::from_secs(600);
+
+struct MetaEntry {
+    meta: Meta,
+    touched: std::time::Instant,
+}
+
 pub struct Cache {
     root: PathBuf,
     slice_size: u64,
     locks: Mutex<LockMap>,
     tmp_counter: AtomicU64,
+    metas: Mutex<HashMap<String, MetaEntry>>,
+    /// Bytes stored, kept up to date between full scans.
+    stored: AtomicU64,
 }
 
 pub fn now_secs() -> u64 {
@@ -66,7 +81,28 @@ impl Cache {
             slice_size,
             locks: Mutex::new(HashMap::new()),
             tmp_counter: AtomicU64::new(0),
+            metas: Mutex::new(HashMap::new()),
+            stored: AtomicU64::new(0),
         }
+    }
+
+    /// Bytes stored, as of the last scan plus everything written since.
+    pub fn stored_bytes(&self) -> u64 {
+        self.stored.load(Ordering::Relaxed)
+    }
+
+    fn remember(&self, key: &str, meta: &Meta) {
+        let mut m = self.metas.lock().unwrap();
+        if m.len() >= META_MEMORY {
+            m.clear();
+        }
+        m.insert(
+            key.to_string(),
+            MetaEntry {
+                meta: meta.clone(),
+                touched: std::time::Instant::now(),
+            },
+        );
     }
 
     pub fn slice_size(&self) -> u64 {
@@ -114,14 +150,24 @@ impl Cache {
     }
 
     pub async fn read_meta(&self, key: &str) -> Option<Meta> {
+        if let Some(e) = self.metas.lock().unwrap().get(key) {
+            return Some(e.meta.clone());
+        }
         let data = tokio::fs::read(self.meta_path(key)).await.ok()?;
         let meta: Meta = serde_json::from_slice(&data).ok()?;
-        (meta.slice_size == self.slice_size).then_some(meta)
+        if meta.slice_size != self.slice_size {
+            return None;
+        }
+        self.remember(key, &meta);
+        Some(meta)
     }
 
     pub async fn write_meta(&self, key: &str, meta: &Meta) -> io::Result<()> {
         let data = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
-        self.write_atomic(&self.meta_path(key), &data).await
+        self.write_atomic(&self.meta_path(key), &data).await?;
+        self.stored.fetch_add(data.len() as u64, Ordering::Relaxed);
+        self.remember(key, meta);
+        Ok(())
     }
 
     /// Read a slice if it is stored and has the expected length.
@@ -135,16 +181,29 @@ impl Cache {
     }
 
     pub async fn write_slice(&self, key: &str, idx: u64, data: &[u8]) -> io::Result<()> {
-        self.write_atomic(&self.slice_path(key, idx), data).await
+        self.write_atomic(&self.slice_path(key, idx), data).await?;
+        self.stored.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Remove a stored object, for example when the CDN's copy changed size.
     pub async fn remove(&self, key: &str) {
+        self.metas.lock().unwrap().remove(key);
         let _ = tokio::fs::remove_dir_all(self.dir(key)).await;
     }
 
     /// Mark an object as recently used, so the size limit removes it last.
+    /// Only writes to disk if the last mark is more than `TOUCH_EVERY` old.
     pub async fn touch(&self, key: &str) {
+        {
+            let mut m = self.metas.lock().unwrap();
+            if let Some(e) = m.get_mut(key) {
+                if e.touched.elapsed() < TOUCH_EVERY {
+                    return;
+                }
+                e.touched = std::time::Instant::now();
+            }
+        }
         let path = self.meta_path(key);
         let _ = tokio::task::spawn_blocking(move || {
             std::fs::File::options()
@@ -186,18 +245,28 @@ impl Cache {
     /// Remove least recently used objects until the cache is at most 90% of `max_bytes` and
     /// at least `min_free_bytes` of disk space is free (lancache's CACHE_DISK_SIZE and
     /// MIN_FREE_DISK). Returns (bytes stored afterwards, objects removed).
-    pub async fn evict(&self, max_bytes: u64, min_free_bytes: u64) -> (u64, usize) {
+    ///
+    /// With `full_scan` false, the disk is only walked when the tracked size or the free
+    /// space says something must go; walking millions of slice files every minute is slow.
+    pub async fn evict(
+        &self,
+        max_bytes: u64,
+        min_free_bytes: u64,
+        full_scan: bool,
+    ) -> (u64, usize) {
         let objects = self.objects();
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
+        if !full_scan {
+            let stored = self.stored_bytes();
+            let free = free_space(&root, min_free_bytes);
+            if stored <= max_bytes && free >= min_free_bytes {
+                return (stored, 0);
+            }
+        }
+        let (total, removed) = tokio::task::spawn_blocking(move || {
             let mut list = scan(&objects);
             let mut total: u64 = list.iter().map(|o| o.bytes).sum();
-            let free = if min_free_bytes > 0 {
-                let _ = std::fs::create_dir_all(&root);
-                fs4::available_space(&root).unwrap_or(u64::MAX)
-            } else {
-                u64::MAX
-            };
+            let free = free_space(&root, min_free_bytes);
             let free_shortfall = min_free_bytes.saturating_sub(free);
             if total <= max_bytes && free_shortfall == 0 {
                 return (total, 0);
@@ -222,8 +291,22 @@ impl Cache {
             (total, removed)
         })
         .await
-        .unwrap_or((0, 0))
+        .unwrap_or((0, 0));
+        self.stored.store(total, Ordering::Relaxed);
+        if removed > 0 {
+            self.metas.lock().unwrap().clear();
+        }
+        (total, removed)
     }
+}
+
+/// Free disk space where the cache lives; `u64::MAX` when no minimum is set.
+pub fn free_space(root: &Path, min_free_bytes: u64) -> u64 {
+    if min_free_bytes == 0 {
+        return u64::MAX;
+    }
+    let _ = std::fs::create_dir_all(root);
+    fs4::available_space(root).unwrap_or(u64::MAX)
 }
 
 struct ObjectInfo {
@@ -338,12 +421,14 @@ mod tests {
             c.write_slice(k, 0, &[0u8; 1000]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Use the oldest one again so it is kept.
+        // Use the oldest one again so it is kept. A fresh Cache (as after a restart) has no
+        // in-memory touch time, so this writes to disk.
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let c = Cache::new(dir.path(), 1000);
         c.touch(&keys[0]).await;
         let before = c.size().await;
         let per_object = before / 3;
-        let (after, removed) = c.evict(per_object * 2 + 10, 0).await;
+        let (after, removed) = c.evict(per_object * 2 + 10, 0, true).await;
         assert_eq!(removed, 2, "evict down to 90% of the limit");
         assert!(after <= per_object * 2);
         assert!(c.read_meta(&keys[0]).await.is_some());

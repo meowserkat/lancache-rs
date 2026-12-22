@@ -19,7 +19,7 @@ the pieces into one binary that also runs on Windows, with no Docker needed.
 | DNS server | 53 | Answers the download hostnames of supported services with the cache's IP, using the community [cache-domains](https://github.com/uklans/cache-domains) lists. Forwards everything else to your normal DNS (`upstream_dns`). |
 | Caching proxy | 80 | Launchers download over plain HTTP. Each file is stored on disk in 1 MiB slices; slices already stored are served from disk, missing ones are fetched once from the real CDN, even when many PCs ask at the same time. |
 | HTTPS pass-through | 443 | HTTPS can't be cached, so connections to cached hostnames are passed to the real server unchanged (logins, manifests). |
-| Admin page | 9581 (localhost) | Live dashboard at `http://127.0.0.1:9581/`: bytes served from cache vs internet per service, hit rate and cache size. JSON at `/api/stats`. |
+| Admin page | 9581 (localhost) | Live dashboard at `http://127.0.0.1:9581/`, styled after Netdata: per-second charts of traffic served from cache vs pulled from the internet, gauges, per-service split, recent requests, DNS activity and system details. JSON at `/api/stats`, `/api/series?seconds=N`, `/api/requests` and `/api/system`. |
 
 Services covered are whatever cache-domains lists (27 services at the time of writing),
 including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update), `riot`,
@@ -93,7 +93,7 @@ lancache-rs tells you what is likely holding the port. The usual suspects:
 | `cache_dir` | `/var/cache/lancache` or `C:\ProgramData\lancache\cache` | Where downloads are stored. |
 | `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this (CACHE_DISK_SIZE). |
 | `cache_min_free_gb` | `10` | Free disk space to keep (MIN_FREE_DISK). |
-| `access_log` | `<cache_dir>/logs/access.log` | lancache-format access log. |
+| `access_log` | `<cache_dir>/logs/access.log` | lancache-format access log, one line per request. To also print every request in the console, set the environment variable `RUST_LOG=info,lancache::access=debug`. |
 | `dns.answer_ips` | `cache_ip` | IPs given out for cached names (LANCACHE_IP). |
 | `cache_domains.enabled_services` | all | Only cache these services. |
 | `stats.listen` | `127.0.0.1:9581` | Admin page. `0.0.0.0:9581` opens it to the LAN; `""` turns it off. |

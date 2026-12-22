@@ -20,6 +20,7 @@ and where lancache-rs implements it.
 | Lookups from the cache's own IPs are never rewritten (`rpz-client-ip ... rpz-passthru`) | Same; plus `dns.passthru_ips` = `PASSTHRU_IPS` |
 | AAAA and other types for cached names: CNAME only, so clients use IPv4 | Same |
 | Everything else forwarded to `UPSTREAM_DNS` (default 8.8.8.8), DNSSEC validation off | Forwarded to `upstream_dns` (default 8.8.8.8, 8.8.4.4), asked in parallel |
+| bind caches forwarded answers for their TTL | Same: answers kept in memory for their TTL (at most 1 hour; NXDOMAIN and empty answers 1 minute), TTLs counted down, the client's query ID and spelling kept |
 | `CACHE_DOMAINS_REPO`, `NOFETCH` (use stored copy when offline) | `cache_domains.url` / `cache_domains.path`; falls back to the saved copy when offline |
 
 ## HTTP cache (monolithic)
@@ -51,7 +52,10 @@ and where lancache-rs implements it.
 | `CACHE_DISK_SIZE` (LRU pruning) | `cache_max_size_gb` |
 | `MIN_FREE_DISK` (default 10g) | `cache_min_free_gb` (default 10) |
 | `proxy_max_temp_file_size 40960m` | No limit |
-| Metrics on :8080 `/nginx_status` | Admin dashboard and JSON on :9581 |
+| nginx keeps the cache index and LRU order in memory (`keys_zone`) | Download metadata kept in memory; last-used time written to disk at most every 10 minutes per download; cache size tracked as it grows, full disk walk only at startup, every 6 hours, or when a limit is reached |
+| HTTP/1.1 keep-alive and pipelining (Steam pipelines chunk requests) | Same; pipelined replies are flushed together |
+| `access_log ... buffer` | access.log buffered and written once a second |
+| Metrics on :8080 `/nginx_status` | Netdata-style admin dashboard on :9581: live traffic from cache vs from internet, per-service split, request list, DNS. JSON at `/api/stats`, `/api/series`, `/api/requests`, `/api/system` |
 
 ## HTTPS (monolithic stream / sniproxy)
 

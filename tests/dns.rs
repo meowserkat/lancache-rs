@@ -73,6 +73,7 @@ async fn start(upstream: Vec<SocketAddr>) -> (SocketAddr, Arc<Stats>) {
         upstream,
         ttl: 60,
         stats: stats.clone(),
+        cache: Default::default(),
     });
     let (udp, tcp, addr) = bind_pair().await;
     tokio::spawn(server.clone().serve_udp(udp));
@@ -114,6 +115,19 @@ async fn other_names_are_forwarded() {
     assert_eq!(&r[0..2], &[0, 3]);
     assert_eq!(last_ip(&r), [93, 184, 216, 34]);
     assert_eq!(stats.snapshot().dns_forwarded, 1);
+}
+
+#[tokio::test]
+async fn repeated_lookups_come_from_the_dns_cache() {
+    let up = fake_upstream().await;
+    let (addr, stats) = start(vec![up]).await;
+    ask_udp(addr, &query(10, "example.net", 1)).await;
+    let r = ask_udp(addr, &query(11, "EXAMPLE.net", 1)).await;
+    assert_eq!(&r[0..2], &[0, 11], "the client's own query ID");
+    assert_eq!(last_ip(&r), [93, 184, 216, 34]);
+    let s = stats.snapshot();
+    assert_eq!(s.dns_forwarded, 1, "only the first lookup went upstream");
+    assert_eq!(s.dns_cache_hits, 1);
 }
 
 #[tokio::test]
