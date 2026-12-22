@@ -63,6 +63,7 @@ var
   Code: Integer;
   Log: String;
   Output: AnsiString;
+  NL: String;
 begin
   if CurStep <> ssPostInstall then
     exit;
@@ -72,10 +73,11 @@ begin
        '/c ""' + ExpandConstant('{app}\lancache.exe') + '" setup > "' + Log + '" 2>&1"',
        '', SW_HIDE, ewWaitUntilTerminated, Code);
   LoadStringFromFile(Log, Output);
+  NL := Chr(13) + Chr(10);
   if Code <> 0 then
-    MsgBox('lancache was installed, but setup could not finish:' + #13#10#13#10 + String(Output) +
-           #13#10 + 'Fix the problem, then run "lancache.exe setup" from an Administrator prompt in ' +
-           ExpandConstant('{app}') + '.', mbError, MB_OK)
+    MsgBox('lancache was installed, but setup could not finish:' + NL + NL + String(Output) + NL +
+      'Fix the problem, then run "lancache.exe setup" from an Administrator prompt in ' +
+      ExpandConstant('{app}') + '.', mbError, MB_OK)
   else if not WizardSilent then
     MsgBox(String(Output), mbInformation, MB_OK);
 end;
