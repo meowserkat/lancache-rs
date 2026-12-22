@@ -129,7 +129,14 @@ pub fn request_host<B>(req: &Request<B>) -> Option<String> {
         raw.split(':').next()?.to_string()
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+    // Only plain hostnames and IPv4 addresses. Anything else (such as "a.com@b.com") could
+    // change which server the upstream URL points at.
+    let valid = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_');
+    valid.then_some(host)
 }
 
 /// Requests lancache never caches: Steam's /server-status, the League of Legends updater's
@@ -466,12 +473,19 @@ impl Proxy {
                     continue;
                 }
             };
+            if self.cfg.lan_only && !crate::net::is_lan_client(peer.ip()) {
+                debug!(%peer, "http: refused a client outside the LAN");
+                continue;
+            }
             let _ = stream.set_nodelay(true);
             let local = stream.local_addr().unwrap_or(peer);
             let this = self.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req| this.clone().handle(req, peer, local));
                 if let Err(e) = hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    // Drop connections that never finish sending their headers.
+                    .header_read_timeout(Duration::from_secs(30))
                     .keep_alive(true)
                     // Steam pipelines chunk requests; send replies in batches, like nginx.
                     .pipeline_flush(true)
@@ -602,7 +616,10 @@ impl Proxy {
         local: SocketAddr,
     ) -> Result<Response<Body>> {
         let Some(host) = request_host(&req) else {
-            return Ok(full(StatusCode::BAD_REQUEST, "missing Host header\n"));
+            return Ok(full(
+                StatusCode::BAD_REQUEST,
+                "missing or invalid Host header\n",
+            ));
         };
         let path = req.uri().path().to_string();
         // Steam checks the cache with this, using its own hostname (lancache.steamcontent.com),
@@ -1174,7 +1191,15 @@ mod tests {
             .header("host", "[::1]:80")
             .body(())
             .unwrap();
-        assert_eq!(request_host(&r).as_deref(), Some("::1"));
+        assert_eq!(request_host(&r), None, "IPv6 is not used, as in lancache");
+        for bad in ["a.com@b.com", "a.com/x", "a b", "a.com%2f"] {
+            let r = Request::builder()
+                .uri("/x")
+                .header("host", bad)
+                .body(())
+                .unwrap();
+            assert_eq!(request_host(&r), None, "{bad}");
+        }
     }
 
     #[test]

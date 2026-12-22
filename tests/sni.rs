@@ -80,6 +80,7 @@ async fn splices_cached_hosts_and_refuses_others() {
         upstream,
         upstream_port: backend_port,
         stats: stats.clone(),
+        lan_only: true,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

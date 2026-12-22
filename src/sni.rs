@@ -124,6 +124,8 @@ pub struct SniProxy {
     pub upstream: Upstream,
     pub upstream_port: u16,
     pub stats: Arc<Stats>,
+    /// Refuse clients outside local networks (no open relay).
+    pub lan_only: bool,
 }
 
 impl SniProxy {
@@ -137,6 +139,10 @@ impl SniProxy {
                     continue;
                 }
             };
+            if self.lan_only && !crate::net::is_lan_client(peer.ip()) {
+                debug!(%peer, "https: refused a client outside the LAN");
+                continue;
+            }
             let this = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = this.handle(stream).await {

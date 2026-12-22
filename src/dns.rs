@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 use crate::dnscache::{self, DnsCache};
 use crate::domains::DomainMap;
+use crate::net::is_lan_client;
 use crate::stats::Stats;
 
 const TYPE_A: u16 = 1;
@@ -191,6 +192,8 @@ pub struct DnsServer {
     pub stats: Arc<Stats>,
     /// Answers from upstream, reused until their TTL runs out (bind does the same).
     pub cache: DnsCache,
+    /// Ignore clients outside local networks (no open resolver).
+    pub lan_only: bool,
 }
 
 enum Decision {
@@ -359,6 +362,9 @@ impl DnsServer {
                     continue;
                 }
             };
+            if self.lan_only && !is_lan_client(peer.ip()) {
+                continue;
+            }
             let pkt = buf[..n].to_vec();
             let this = self.clone();
             let sock = sock.clone();
@@ -381,6 +387,9 @@ impl DnsServer {
                     continue;
                 }
             };
+            if self.lan_only && !is_lan_client(peer.ip()) {
+                continue;
+            }
             let this = self.clone();
             tokio::spawn(async move {
                 loop {

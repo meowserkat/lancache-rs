@@ -1,6 +1,6 @@
 [package]
 name = "lancache-rs"
-version = "0.0.11"
+version = "0.0.12"
 edition = "2024"
 rust-version = "1.88"
 description = "LAN party download cache for Steam, Epic, Battle.net and Windows Update"
@@ -40,3 +40,9 @@ windows-service = "0.8.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
+
+# Smaller, faster release builds: whole-program optimization and no debug symbols.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

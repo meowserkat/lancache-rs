@@ -91,6 +91,7 @@ impl App {
                 ttl: cfg.dns.ttl,
                 stats: self.stats.clone(),
                 cache: Default::default(),
+                lan_only: cfg.lan_only,
             });
             tasks.spawn(server.clone().serve_udp(udp));
             tasks.spawn(server.serve_tcp(tcp));
@@ -119,6 +120,7 @@ impl App {
                 upstream: self.upstream.clone(),
                 upstream_port: cfg.https_passthrough.upstream_port,
                 stats: self.stats.clone(),
+                lan_only: cfg.lan_only,
             });
             tasks.spawn(sni.serve(listener));
             info!(%addr, "HTTPS pass-through listening");
@@ -318,6 +320,24 @@ impl AdminInfo {
     }
 }
 
+/// The admin page answers only when opened by IP address, `localhost` or this machine's
+/// name. A web page using DNS rebinding would arrive with its own hostname instead.
+fn admin_host_ok(host: &str, hostname: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
+    let name = name.trim_end_matches('.');
+    name.parse::<IpAddr>().is_ok()
+        || name.eq_ignore_ascii_case("localhost")
+        || name.eq_ignore_ascii_case(hostname)
+        || name
+            .split('.')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(hostname) && name.ends_with(".local"))
+}
+
 /// Admin web page: the dashboard at `/` and its JSON under `/api/`.
 async fn serve_stats(listener: TcpListener, info: Arc<AdminInfo>) -> Result<()> {
     loop {
@@ -327,22 +347,68 @@ async fn serve_stats(listener: TcpListener, info: Arc<AdminInfo>) -> Result<()> 
         let info = info.clone();
         tokio::spawn(async move {
             let svc = service_fn(move |req: Request<Incoming>| {
-                let (status, ctype, body) =
-                    info.route(req.uri().path(), req.uri().query().unwrap_or(""));
+                let host = req
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let (status, ctype, body) = if !admin_host_ok(host, &info.hostname) {
+                    // A web page can't use DNS rebinding to read the admin page.
+                    (
+                        421,
+                        "text/plain",
+                        Bytes::from_static(b"open the admin page by IP address or localhost\n"),
+                    )
+                } else if req.method() != http::Method::GET && req.method() != http::Method::HEAD {
+                    (405, "text/plain", Bytes::from_static(b"read only\n"))
+                } else {
+                    info.route(req.uri().path(), req.uri().query().unwrap_or(""))
+                };
                 async move {
                     Ok::<_, Infallible>(
                         Response::builder()
                             .status(status)
                             .header("content-type", ctype)
                             .header("cache-control", "no-store")
+                            .header("x-content-type-options", "nosniff")
+                            .header("x-frame-options", "DENY")
+                            .header("referrer-policy", "no-referrer")
+                            .header(
+                                "content-security-policy",
+                                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+                            )
                             .body(Full::new(body))
                             .unwrap(),
                     )
                 }
             });
             let _ = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(30))
                 .serve_connection(TokioIo::new(stream), svc)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::admin_host_ok;
+
+    #[test]
+    fn admin_hosts() {
+        for h in [
+            "127.0.0.1:9581",
+            "localhost:9581",
+            "192.168.1.5:9581",
+            "[::1]:9581",
+            "CACHE-PC:9581",
+            "cache-pc.local",
+        ] {
+            assert!(admin_host_ok(h, "cache-pc"), "{h}");
+        }
+        for h in ["evil.example:9581", "", "cache-pc.evil.example"] {
+            assert!(!admin_host_ok(h, "cache-pc"), "{h}");
+        }
     }
 }

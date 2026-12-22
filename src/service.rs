@@ -28,7 +28,12 @@ pub fn install(config: &Path) -> Result<()> {
     let unit_path = Path::new("/etc/systemd/system/lancache.service");
     std::fs::write(unit_path, systemd_unit(&exe, &config))
         .with_context(|| format!("writing {} (run with sudo)", unit_path.display()))?;
-    for args in [&["daemon-reload"][..], &["enable", "--now", SERVICE_NAME]] {
+    // restart (not just start) so a reinstall after an upgrade runs the new program.
+    for args in [
+        &["daemon-reload"][..],
+        &["enable", SERVICE_NAME],
+        &["restart", SERVICE_NAME],
+    ] {
         let ok = Command::new("systemctl").args(args).status()?.success();
         if !ok {
             bail!("systemctl {} failed", args.join(" "));
@@ -187,9 +192,20 @@ mod windows {
             account_name: None, // LocalSystem
             account_password: None,
         };
-        let service = manager
-            .create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-            .context("creating the service (is it already installed?)")?;
+        let access =
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+        // Installing again (for example after an upgrade) updates the existing service.
+        let service = match manager.open_service(SERVICE_NAME, access) {
+            Ok(existing) => {
+                existing
+                    .change_config(&info)
+                    .context("updating the existing service")?;
+                existing
+            }
+            Err(_) => manager
+                .create_service(&info, access)
+                .context("creating the service")?,
+        };
         service.set_description(
             "Caches Steam, Epic, Battle.net and Windows Update downloads for the LAN.",
         )?;
@@ -204,7 +220,9 @@ mod windows {
             &program,
             "enable=yes",
         ]);
-        service.start::<&str>(&[]).context("starting the service")?;
+        if service.query_status()?.current_state == ServiceState::Stopped {
+            service.start::<&str>(&[]).context("starting the service")?;
+        }
         println!(
             "Installed and started the lancache service, and allowed it through Windows Firewall."
         );

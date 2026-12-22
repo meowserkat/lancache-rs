@@ -27,10 +27,9 @@ From a guest PC:
 ```bat
 nslookup lancache.steamcontent.com
 ```
-should answer with the cache IP. Then start a download and look at the cache machine's log
-(`journalctl -u lancache -f`, or `C:\ProgramData\lancache\lancache.log`): you should see
-`caching new download` lines, and later downloads of the same game show up as hits on the
-stats page.
+should answer with the cache IP. Then start a download and watch the dashboard on the cache
+machine (http://127.0.0.1:9581/): the first download shows as traffic from internet, and
+later downloads of the same game show as traffic from cache, with HIT in the request list.
 
 Steam shows its download source in *Steam > Settings > Downloads*; with the cache working,
 the second PC's download speed should be close to your LAN speed.

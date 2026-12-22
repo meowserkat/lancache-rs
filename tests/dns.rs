@@ -74,6 +74,7 @@ async fn start(upstream: Vec<SocketAddr>) -> (SocketAddr, Arc<Stats>) {
         ttl: 60,
         stats: stats.clone(),
         cache: Default::default(),
+        lan_only: true,
     });
     let (udp, tcp, addr) = bind_pair().await;
     tokio::spawn(server.clone().serve_udp(udp));

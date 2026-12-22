@@ -4,6 +4,43 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.12] - 2026-12-22
+
+### Added
+- One-click install. Windows: `lancache-rs-v…-windows-setup.exe` installs the program and
+  the service, opens the firewall, writes a config with this PC's LAN address and opens the
+  dashboard; running a newer installer upgrades in place and keeps settings. It adds Start
+  menu shortcuts (dashboard, diagnose, settings) and a normal uninstaller. Linux: the
+  `.tar.gz` has `install.sh` and `uninstall.sh`.
+- `lancache setup [--ip <address>]`: writes a config for this machine if there is none,
+  installs and starts the service, and checks that it answers.
+- Every version bump pushed to `main` publishes a GitHub Release automatically, with the
+  installer, the downloads, `SHA256SUMS.txt` and the CHANGELOG notes.
+- CI runs `cargo audit` (RustSec) on every push.
+
+### Security
+- `lan_only` (default on): DNS, HTTP and HTTPS only answer private, loopback, link-local and
+  CGNAT addresses, so an exposed cache can't be used as an open resolver or open proxy.
+- Host headers must be plain hostnames or IPv4 addresses, so a crafted Host such as
+  `a.com@b.com` can't redirect the upstream request.
+- HTTP connections that don't finish sending headers within 30 seconds are closed
+  (slow-client protection), on the cache and the admin page.
+- Admin page: refuses DNS-rebinding requests (Host must be an IP, `localhost` or this
+  machine's name), only allows GET/HEAD, and sends no-sniff, no-frame and
+  Content-Security-Policy headers.
+
+### Changed
+- Smaller, faster release build (thin LTO, one codegen unit, stripped): the Linux binary
+  went from 15 MB to 9.7 MB.
+- Installing the service again updates it instead of failing, and on Linux restarts it so an
+  upgrade takes effect.
+- Running `lancache` with no config explains how to set it up; on Windows, a double-clicked
+  `lancache.exe` keeps its window open so the message can be read.
+- README: new three-step quick start.
+
+### Fixed
+- README named the wrong environment variable for logging (`RUST_LOG`); it is `LANCACHE_LOG`.
+
 ## [0.0.11] - 2026-12-22
 
 ### Added

@@ -37,3 +37,11 @@ jobs:
             target/release/lancache
             target/release/lancache.exe
           if-no-files-found: error
+
+  audit:
+    name: Security audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit

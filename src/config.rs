@@ -39,6 +39,11 @@ pub struct Config {
     /// Set to "" to turn it off.
     #[serde(default)]
     pub access_log: Option<PathBuf>,
+    /// Only serve clients on local networks (private, loopback, link-local and CGNAT
+    /// addresses). Keeps the cache from becoming an open DNS resolver or open proxy if its
+    /// ports are ever reachable from the internet.
+    #[serde(default = "default_true")]
+    pub lan_only: bool,
     #[serde(default)]
     pub dns: DnsConfig,
     #[serde(default)]
@@ -165,6 +170,10 @@ impl Default for StatsConfig {
 }
 
 /// Same default as lancache (Google DNS).
+fn default_true() -> bool {
+    true
+}
+
 fn default_upstream_dns() -> Vec<IpAddr> {
     vec![
         IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
@@ -316,6 +325,10 @@ cache_min_free_gb = 10
 
 # lancache-format access log (default: <cache_dir>/logs/access.log, "" turns it off).
 # access_log = "/var/log/lancache/access.log"
+
+# Only answer PCs on local networks (private addresses). Keeps the cache from being used as
+# an open DNS resolver or proxy if a port is ever opened to the internet.
+lan_only = true
 
 [dns]
 enabled = true

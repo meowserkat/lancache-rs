@@ -7,6 +7,29 @@ use anyhow::{Result, anyhow};
 use tokio::net::{TcpListener, UdpSocket};
 
 /// What to tell the user when `port` cannot be bound.
+/// Whether a client address is on a local network: private, loopback, link-local or
+/// carrier-grade NAT ranges. Used to refuse the internet when the cache is reachable from it,
+/// so it can't be used as an open DNS resolver or open proxy.
+pub fn is_lan_client(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_lan_client(IpAddr::V4(v4));
+            }
+            let seg = v6.segments()[0];
+            v6.is_loopback() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn bind_hint(port: u16, kind: ErrorKind) -> String {
     let mut hints: Vec<&str> = Vec::new();
     match kind {
@@ -78,6 +101,33 @@ pub async fn bind_udp(addr: SocketAddr, what: &str) -> Result<UdpSocket> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_clients() {
+        for ip in [
+            "10.1.2.3",
+            "192.168.0.5",
+            "172.16.9.9",
+            "127.0.0.1",
+            "100.64.1.1",
+            "169.254.1.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:192.168.1.2",
+        ] {
+            assert!(is_lan_client(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.128.0.1",
+            "2001:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!is_lan_client(ip.parse().unwrap()), "{ip}");
+        }
+    }
 
     #[test]
     fn hints_for_common_problems() {

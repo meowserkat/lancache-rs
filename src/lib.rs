@@ -11,6 +11,7 @@ pub mod proxy;
 pub mod server;
 pub mod service;
 pub mod session;
+pub mod setup;
 pub mod sni;
 pub mod stats;
 pub mod upstream;

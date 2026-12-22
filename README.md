@@ -27,49 +27,67 @@ including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update)
 
 ## Quick start
 
-1. Give the cache machine a fixed LAN IP (for example `192.168.1.10`) and a big disk.
-2. Download the latest release from the
-   [Releases page](https://github.com/meowserkat/lancache-rs/releases): `lancache.exe` for
-   Windows (no installer, nothing else needed) or the `linux-x64.tar.gz` for Ubuntu 22.04+.
-   Or build it yourself with `cargo build --release`.
-3. Write a config file:
-   ```sh
-   lancache example-config > lancache.toml   # then set cache_ip
-   lancache --config lancache.toml check-config
-   ```
-   Once it is running, `lancache --config lancache.toml diagnose` checks every part and
-   explains anything that fails.
-4. Run it:
-   - **Ubuntu:** `sudo lancache --config lancache.toml run`, or install it as a service (below).
-   - **Windows:** from an Administrator prompt, `lancache.exe --config lancache.toml run`.
-5. Point your LAN at it: set the **DNS server handed out by your router's DHCP** to the cache IP
-   (only the cache IP, no secondary). PCs pick it up when they reconnect or run
-   `ipconfig /renew`.
+You need one PC to be the cache: Windows 10/11 or Ubuntu 22.04+, wired to your network,
+with a big disk (an SSD is best). Downloads go in the **Releases** section on the right of
+this page ([direct link](https://github.com/meowserkat/lancache-rs/releases/latest)).
 
-See [docs/lan-party-checklist.md](docs/lan-party-checklist.md) for the night-of checklist.
+### 1. Install it
 
-## Running as a service
+**Windows:** download `lancache-rs-v…-windows-setup.exe`, run it and click **Next** until it
+finishes. It installs lancache as a service that starts with Windows, allows it through the
+firewall, finds this PC's network address and opens the dashboard. Windows may warn that the
+app is from an unknown publisher: click **More info > Run anyway**.
 
-**Ubuntu (systemd):**
+**Ubuntu / Linux:** download `lancache-rs-v…-linux-x64.tar.gz`, then in a terminal:
 ```sh
-sudo install -m 755 target/release/lancache /usr/local/bin/lancache
-sudo mkdir -p /etc/lancache && sudo cp lancache.toml /etc/lancache/lancache.toml
-sudo lancache --config /etc/lancache/lancache.toml service install
-journalctl -u lancache -f
+tar xzf lancache-rs-v*-linux-x64.tar.gz
+sudo ./lancache-rs-v*-linux-x64/install.sh
 ```
-The unit ([dist/lancache.service](dist/lancache.service)) runs as an unprivileged user with
-only the right to bind ports below 1024, and stores the cache in `/var/cache/lancache`. If
+
+Both print the cache's IP address when they finish, for example `192.168.1.10`.
+To upgrade later, run the newer installer the same way; your settings are kept.
+
+### 2. Point your network at it
+
+In your router's settings, find the **DHCP / LAN** page and set the **DNS server** it hands
+out to the cache's IP, with no second DNS server. While you're there, give the cache PC a
+**fixed address** (often called a DHCP reservation) so its IP never changes.
+
+Then on each gaming PC, reconnect to the network (or run `ipconfig /renew` on Windows).
+
+### 3. Check it works
+
+Open the dashboard on the cache PC: **http://127.0.0.1:9581/** (on Windows there's also a
+*lancache dashboard* shortcut in the Start menu). Start a game download on one PC: it shows
+up as traffic **from internet**. Download the same game on a second PC: it comes **from
+cache**, at your network's full speed.
+
+If something doesn't work, run `lancache diagnose` on the cache PC (Windows: Start menu >
+*Check lancache*). It tests each part and says what to fix. See also the
+[LAN party checklist](docs/lan-party-checklist.md).
+
+### Settings and removing it
+
+- Settings file: `C:\ProgramData\lancache\lancache.toml` (Windows, Start menu > *Edit
+  settings*) or `/etc/lancache/lancache.toml` (Linux). Restart the service after a change:
+  `sc stop lancache && sc start lancache` (Windows, as Administrator) or
+  `sudo systemctl restart lancache`.
+- Logs: `C:\ProgramData\lancache\lancache.log`, or `journalctl -u lancache -f`.
+- Remove: *Add or remove programs > lancache-rs* on Windows, or
+  `sudo ./uninstall.sh` on Linux. Downloaded games stay in the cache folder until you delete it.
+
+## Manual setup
+
+Prefer to do it by hand? `lancache example-config > lancache.toml`, set `cache_ip`, check it
+with `lancache --config lancache.toml check-config`, then either run it in a terminal
+(`sudo lancache --config lancache.toml run`, or an Administrator prompt on Windows) or install
+the service with `lancache --config lancache.toml service install`. `lancache setup --ip
+<address>` does the config and the service in one go.
+
+The Linux service ([dist/lancache.service](dist/lancache.service)) runs as an unprivileged
+user that may only bind ports below 1024, and stores the cache in `/var/cache/lancache`. If
 you use another `cache_dir`, add it with `sudo systemctl edit lancache`
 (`[Service]` `ReadWritePaths=/your/dir`).
-
-**Windows** (Administrator prompt):
-```bat
-mkdir C:\ProgramData\lancache
-copy lancache.toml C:\ProgramData\lancache\lancache.toml
-lancache.exe --config C:\ProgramData\lancache\lancache.toml service install
-```
-This installs an auto-start service, allows it through Windows Firewall and starts it. Logs go
-to `C:\ProgramData\lancache\lancache.log`. Remove it with `lancache.exe service uninstall`.
 
 ## Ports already in use?
 
@@ -93,10 +111,11 @@ lancache-rs tells you what is likely holding the port. The usual suspects:
 | `cache_dir` | `/var/cache/lancache` or `C:\ProgramData\lancache\cache` | Where downloads are stored. |
 | `cache_max_size_gb` | `1000` | Least recently used downloads are removed past this (CACHE_DISK_SIZE). |
 | `cache_min_free_gb` | `10` | Free disk space to keep (MIN_FREE_DISK). |
-| `access_log` | `<cache_dir>/logs/access.log` | lancache-format access log, one line per request. To also print every request in the console, set the environment variable `RUST_LOG=info,lancache::access=debug`. |
+| `access_log` | `<cache_dir>/logs/access.log` | lancache-format access log, one line per request. To also print every request in the console, set the environment variable `LANCACHE_LOG=info,lancache::access=debug`. |
 | `dns.answer_ips` | `cache_ip` | IPs given out for cached names (LANCACHE_IP). |
 | `cache_domains.enabled_services` | all | Only cache these services. |
 | `stats.listen` | `127.0.0.1:9581` | Admin page. `0.0.0.0:9581` opens it to the LAN; `""` turns it off. |
+| `lan_only` | `true` | Only answer PCs with private (LAN) addresses, so the cache can't be abused as an open DNS server or proxy from the internet. |
 
 Logging detail can be raised with `LANCACHE_LOG=debug`.
 
@@ -108,10 +127,23 @@ cargo clippy --all-targets -- -D warnings
 ```
 CI builds and tests on Ubuntu and Windows for every push.
 
-To publish a release: bump `version` in `Cargo.toml` and the CHANGELOG, push, then on GitHub
-choose **Releases > Draft a new release**, create tag `vX.Y.Z` (matching `Cargo.toml`) on
-`main`, and publish. The Release workflow builds the Windows and Ubuntu downloads and
-attaches them to the release.
+To publish a release: bump `version` in `Cargo.toml`, add a CHANGELOG section for it and
+push to `main`. The Release workflow tests and builds the Windows installer, the Windows
+`.exe` and `.zip`, and the Linux `.tar.gz`, then publishes GitHub Release `vX.Y.Z` with
+those files, a `SHA256SUMS.txt` and the CHANGELOG notes.
+
+## Security
+
+- The cache only answers PCs on private networks (`lan_only`). Don't forward ports 53, 80
+  or 443 to it from the internet.
+- The admin page listens on this machine only (`127.0.0.1`), is read-only, and refuses
+  requests that don't use an IP address, `localhost` or the machine's own name, so a web
+  page can't read it through DNS rebinding. If you open it to the LAN, anyone on the LAN can
+  see download activity.
+- HTTPS is never decrypted: it is passed through untouched.
+- As with lancache, Steam downloads from any CDN host share one cache entry per file; Steam
+  checks every chunk it receives, so a bad copy can't be installed.
+- CI runs `cargo audit` against the RustSec advisory database on every push.
 
 ## Status
 

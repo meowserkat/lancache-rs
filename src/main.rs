@@ -28,6 +28,16 @@ struct Cli {
 enum Command {
     /// Run the cache (the default).
     Run,
+    /// One-step setup: write a config for this machine (if there is none) and install and
+    /// start the background service. Needs root / Administrator.
+    Setup {
+        /// This machine's LAN address. Found automatically if left out.
+        #[arg(long)]
+        ip: Option<std::net::Ipv4Addr>,
+        /// Only write the config; don't install the service.
+        #[arg(long)]
+        no_service: bool,
+    },
     /// Check the config file and the cache-domains lists, then exit.
     CheckConfig,
     /// Print an example config file.
@@ -113,10 +123,19 @@ async fn real_main(cli: Cli) -> Result<()> {
             let cfg = Config::load(&path)?;
             lancache_rs::diagnose::run(&cfg).await
         }
+        Command::Setup { ip, no_service } => lancache_rs::setup::run(&path, ip, !no_service),
         Command::Service(ServiceCommand::Install) => service::install(&path),
         Command::Service(ServiceCommand::Uninstall) => service::uninstall(),
         Command::Service(ServiceCommand::Run) => unreachable!("handled in main"),
         Command::Run => {
+            if !path.exists() {
+                anyhow::bail!(
+                    "no config file at {}.\n\nTo set up lancache, run `lancache setup` as \
+                     Administrator (Windows) or with sudo (Linux), or use the installer from the \
+                     Releases page.",
+                    path.display()
+                );
+            }
             let cfg = Config::load(&path)?;
             App::new(cfg).await?.run(shutdown_signal()).await
         }
@@ -139,11 +158,17 @@ fn main() -> ExitCode {
         };
     }
     init_logging(None);
+    // Started by double-clicking the .exe: keep the window open so the message can be read.
+    let double_clicked = cfg!(windows) && std::env::args().len() == 1;
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     match rt.block_on(real_main(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
+            if double_clicked {
+                eprintln!("\nPress Enter to close.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
             ExitCode::FAILURE
         }
     }
