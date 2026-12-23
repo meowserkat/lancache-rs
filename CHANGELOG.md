@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.14] - 2026-12-23
+
+### Changed
+- lancache-rs now lives in the `lancache-rs/` folder of
+  [claude-projects](https://github.com/meowserkat/claude-projects). Releases are named
+  `lancache-rs-vX.Y.Z`, and `lancache-rs-latest` always holds the newest
+  `lancache-rs-setup.exe`. No change to the program itself.
+
 ## [0.0.13] - 2026-12-23
 
 ### Changed

@@ -28,19 +28,18 @@ including `steam`, `epicgames`, `blizzard` (Battle.net), `wsus` (Windows Update)
 ## Quick start
 
 You need one PC to be the cache: Windows 10/11 or Ubuntu 22.04+, wired to your network,
-with a big disk (an SSD is best). Downloads go in the **Releases** section on the right of
-this page ([direct link](https://github.com/meowserkat/lancache-rs/releases/latest)).
+with a big disk (an SSD is best).
 
 ### 1. Install it
 
-**Windows:** download `lancache-rs-v…-windows-setup.exe`, run it and click **Next** until it
+**Windows:** [download lancache-rs-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/lancache-rs-latest/lancache-rs-setup.exe), run it and click **Next** until it
 finishes. It installs lancache as a service that starts with Windows, allows it through the
 firewall, finds this PC's network address and opens the dashboard. Windows may warn that the
 app is from an unknown publisher: click **More info > Run anyway**.
 
-**Ubuntu / Linux:** download `lancache-rs-v…-linux-x64.tar.gz`, then in a terminal:
+**Ubuntu / Linux:** [download lancache-rs-linux-x64.tar.gz](https://github.com/meowserkat/claude-projects/releases/download/lancache-rs-latest/lancache-rs-linux-x64.tar.gz), then in a terminal:
 ```sh
-tar xzf lancache-rs-v*-linux-x64.tar.gz
+tar xzf lancache-rs-linux-x64.tar.gz
 sudo ./lancache-rs-v*-linux-x64/install.sh
 ```
 
@@ -125,12 +124,13 @@ Logging detail can be raised with `LANCACHE_LOG=debug`.
 cargo test        # unit and end-to-end tests (fake CDN, fake DNS)
 cargo clippy --all-targets -- -D warnings
 ```
-CI builds and tests on Ubuntu and Windows for every push.
+CI builds and tests on Ubuntu and Windows for every change.
 
-To publish a release: bump `version` in `Cargo.toml`, add a CHANGELOG section for it and
-push to `main`. The Release workflow tests and builds the Windows installer, the Windows
-`.exe` and `.zip`, and the Linux `.tar.gz`, then publishes GitHub Release `vX.Y.Z` with
-those files, a `SHA256SUMS.txt` and the CHANGELOG notes.
+To publish a release: bump `version` in `lancache-rs/Cargo.toml`, add a CHANGELOG section for
+it and merge to `main`. The [lancache-rs release](../.github/workflows/lancache-rs-release.yml)
+workflow tests and builds it, then publishes `lancache-rs-vX.Y.Z` and updates
+`lancache-rs-latest` with the Windows installer and `.zip`, the Linux `.tar.gz` and
+`SHA256SUMS.txt`.
 
 ## Security
 
@@ -143,7 +143,7 @@ those files, a `SHA256SUMS.txt` and the CHANGELOG notes.
 - HTTPS is never decrypted: it is passed through untouched.
 - As with lancache, Steam downloads from any CDN host share one cache entry per file; Steam
   checks every chunk it receives, so a bad copy can't be installed.
-- CI runs `cargo audit` against the RustSec advisory database on every push.
+- CI runs `cargo audit` against the RustSec advisory database on every change.
 
 ## Status
 
