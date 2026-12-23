@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.13] - 2026-12-23
+
+### Changed
+- Console and `lancache.log` times are now in this machine's local time, as
+  `2026-12-22 18:24:43.527` (they were UTC, `2026-12-22T18:24:43.527123Z`). `access.log`
+  keeps lancache's format so lancache log tools can still read it.
+
 ## [0.0.12] - 2026-12-22
 
 ### Added

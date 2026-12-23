@@ -9,6 +9,10 @@ use lancache_rs::config::{Config, EXAMPLE_CONFIG, default_config_path};
 use lancache_rs::server::App;
 use lancache_rs::service;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::time::ChronoLocal;
+
+/// Log times in this machine's time zone, for example `2026-12-22 18:24:43.527`.
+const LOG_TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.3f";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -75,11 +79,13 @@ fn init_logging(log_file: Option<PathBuf>) {
     match file {
         Some(f) => tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_timer(ChronoLocal::new(LOG_TIME_FORMAT.into()))
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(f))
             .init(),
         None => tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_timer(ChronoLocal::new(LOG_TIME_FORMAT.into()))
             .with_ansi(std::io::stdout().is_terminal())
             .init(),
     }
