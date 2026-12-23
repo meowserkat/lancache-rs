@@ -474,8 +474,10 @@ async fn download_finishes_when_client_disconnects() {
     let mut r = h.get("/norange/file", None).await;
     let _first = r.chunk().await.unwrap();
     drop(r);
-    // The cache keeps downloading and stores the whole file.
-    for _ in 0..50 {
+    // The cache keeps downloading and stores the whole file. A HEAD asked before it has
+    // finished is passed through to the CDN, so those are counted separately.
+    // Each earlier turn of the loop was one such HEAD.
+    for early_heads in 0..100 {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let r = h
             .client
@@ -484,7 +486,11 @@ async fn download_finishes_when_client_disconnects() {
             .await
             .unwrap();
         if status_of(&r) == "HIT" {
-            assert_eq!(h.cdn.hits("/norange/file"), 1);
+            assert_eq!(
+                h.cdn.hits("/norange/file"),
+                1 + early_heads,
+                "the file itself was downloaded once"
+            );
             return;
         }
     }
