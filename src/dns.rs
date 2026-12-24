@@ -350,8 +350,8 @@ impl DnsServer {
         }
     }
 
-    pub async fn serve_udp(self: Arc<Self>, sock: UdpSocket) -> Result<()> {
-        let sock = Arc::new(sock);
+    pub async fn serve_udp(self: Arc<Self>, sock: impl Into<Arc<UdpSocket>>) -> Result<()> {
+        let sock = sock.into();
         let mut buf = vec![0u8; 4096];
         loop {
             let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -378,7 +378,8 @@ impl DnsServer {
         }
     }
 
-    pub async fn serve_tcp(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    pub async fn serve_tcp(self: Arc<Self>, listener: impl Into<Arc<TcpListener>>) -> Result<()> {
+        let listener = listener.into();
         loop {
             let (mut stream, peer) = match listener.accept().await {
                 Ok(v) => v,

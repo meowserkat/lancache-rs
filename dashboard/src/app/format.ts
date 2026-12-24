@@ -35,4 +35,9 @@ const TIME: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
 export const clock = (t: number) => new Date(t * 1000).toLocaleTimeString([], { ...TIME, second: "2-digit" });
 export const clockShort = (t: number) => new Date(t * 1000).toLocaleTimeString([], TIME);
 export const day = (t: number) => new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+/** The date at midnight, otherwise the time, for axes that cover several days. */
+export const dayOrClock = (t: number) => {
+  const d = new Date(t * 1000);
+  return d.getHours() === 0 && d.getMinutes() === 0 ? day(t) : clockShort(t);
+};
 export const dateTime = (t: number) => new Date(t * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });

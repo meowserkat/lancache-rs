@@ -164,43 +164,45 @@ export function SessionsTable({
 const CACHE_CHIP: Record<string, ChipColor> = { HIT: "blue", MISS: "orange", BYPASS: "gray" };
 
 /** One finished request. It never changes, so it is only drawn once. */
-const Request = memo(function Request({ r }: { r: RequestRow }) {
+const Request = memo(function Request({ r, admin }: { r: RequestRow; admin: boolean }) {
   return (
     <tr>
       <td className="whitespace-nowrap tabular-nums">{clock(r.t)}</td>
-      <td className="whitespace-nowrap">{r.client}</td>
+      {admin && <td className="whitespace-nowrap">{r.client}</td>}
       <td className="whitespace-nowrap">{r.service}</td>
       <td className="tabular-nums">{r.status}</td>
       <td><Chip color={CACHE_CHIP[r.cache] ?? "neutral"}>{r.cache}</Chip></td>
       <td className={cx(right, "whitespace-nowrap")}>{fmtBytes(r.bytes)}</td>
       <td className={cx(right, "whitespace-nowrap")}>{r.ms} ms</td>
-      <td className="max-w-md truncate text-text-secondary!" title={`${r.method} http://${r.host}${r.path}`}>
-        {r.method} {r.host}{r.path}
-      </td>
+      {admin && (
+        <td className="max-w-md truncate text-text-secondary!" title={`${r.method} http://${r.host}${r.path}`}>
+          {r.method} {r.host}{r.path}
+        </td>
+      )}
     </tr>
   );
-}, (a, b) => requestKey(a.r) === requestKey(b.r));
+}, (a, b) => a.admin === b.admin && requestKey(a.r) === requestKey(b.r));
 
 const requestKey = (r: RequestRow) => `${r.t}|${r.client}|${r.method}|${r.host}${r.path}|${r.status}|${r.cache}|${r.bytes}|${r.ms}`;
 
-export function RequestsTable({ requests }: { requests: RequestRow[] }) {
+export function RequestsTable({ requests, admin }: { requests: RequestRow[]; admin: boolean }) {
   // The same request can be in the list more than once, so count repeats from the oldest up.
   const seen = new Map<string, number>();
   const keyed = requests.toReversed().map((r) => {
     const k = requestKey(r);
     const n = seen.get(k) ?? 0;
     seen.set(k, n + 1);
-    return <Request key={`${k}|${n}`} r={r} />;
+    return <Request key={`${k}|${n}`} r={r} admin={admin} />;
   });
   return (
-    <Card title="Recent requests" note="Newest first, last 200">
+    <Card title="Recent requests" note={admin ? "Newest first, last 200" : "Newest first, last 200. Log in as admin to see which PC asked for what."}>
       {requests.length ? (
         <div className="lc-scroll max-h-105">
           <table className="bui-table bui-table-sm">
             <thead>
               <tr>
-                <th>Time</th><th>Client</th><th>Service</th><th>Status</th><th>Cache</th>
-                <th className={right}>Size</th><th className={right}>Time taken</th><th>URL</th>
+                <th>Time</th>{admin && <th>Client</th>}<th>Service</th><th>Status</th><th>Cache</th>
+                <th className={right}>Size</th><th className={right}>Time taken</th>{admin && <th>URL</th>}
               </tr>
             </thead>
             <tbody>{keyed.reverse()}</tbody>

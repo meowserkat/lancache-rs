@@ -5,9 +5,10 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use lancache_rs::config::{Config, EXAMPLE_CONFIG, default_config_path};
+use lancache_rs::config::{EXAMPLE_CONFIG, default_config_path};
 use lancache_rs::server::App;
 use lancache_rs::service;
+use lancache_rs::store::{PasswordHash, Store};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::time::ChronoLocal;
 
@@ -48,6 +49,12 @@ enum Command {
     ExampleConfig,
     /// Check a running cache (DNS, HTTP, HTTPS) from this machine and explain what fails.
     Diagnose,
+    /// Set or change the admin page's password. Everyone who is logged in is logged out.
+    SetPassword,
+    /// Let the service keep its cache in this folder (then pick it on the admin page).
+    /// Restarts the service.
+    #[cfg(unix)]
+    AllowFolder { folder: PathBuf },
     /// Install, remove or run the background service (systemd on Linux, a Windows service).
     #[command(subcommand)]
     Service(ServiceCommand),
@@ -107,6 +114,21 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Ask twice without showing it, or read one line if the input is not a terminal.
+fn ask_password() -> Result<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let first = rpassword::prompt_password("New admin password: ")?;
+    if first != rpassword::prompt_password("Again: ")? {
+        anyhow::bail!("the two passwords are not the same");
+    }
+    Ok(first)
+}
+
 async fn real_main(cli: Cli) -> Result<()> {
     let path = cli.config.unwrap_or_else(default_config_path);
     match cli.command.unwrap_or(Command::Run) {
@@ -115,8 +137,7 @@ async fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::CheckConfig => {
-            let cfg = Config::load(&path)?;
-            let app = App::new(cfg).await?;
+            let app = App::open(&path).await?;
             println!(
                 "Config OK: {} hostnames in {} services ({})",
                 app.domains.len(),
@@ -126,10 +147,18 @@ async fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Diagnose => {
-            let cfg = Config::load(&path)?;
+            let (_, _, cfg) = Store::open(&path)?;
             lancache_rs::diagnose::run(&cfg).await
         }
         Command::Setup { ip, no_service } => lancache_rs::setup::run(&path, ip, !no_service),
+        Command::SetPassword => {
+            let (store, ..) = Store::open(&path)?;
+            store.set_password(PasswordHash::new(&ask_password()?)?)?;
+            println!("The admin password is set. Log in on the admin page with it.");
+            Ok(())
+        }
+        #[cfg(unix)]
+        Command::AllowFolder { folder } => service::allow_folder(&folder),
         Command::Service(ServiceCommand::Install) => service::install(&path),
         Command::Service(ServiceCommand::Uninstall) => service::uninstall(),
         Command::Service(ServiceCommand::Run) => unreachable!("handled in main"),
@@ -142,8 +171,7 @@ async fn real_main(cli: Cli) -> Result<()> {
                     path.display()
                 );
             }
-            let cfg = Config::load(&path)?;
-            App::new(cfg).await?.run(shutdown_signal()).await
+            App::open(&path).await?.run(shutdown_signal()).await
         }
     }
 }

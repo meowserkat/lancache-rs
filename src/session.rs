@@ -65,7 +65,7 @@ struct State {
 }
 
 pub struct Sessions {
-    dir: Option<PathBuf>,
+    dir: Mutex<Option<PathBuf>>,
     state: Mutex<State>,
 }
 
@@ -123,13 +123,33 @@ impl Sessions {
             minutes: Vec::new(),
         };
         Self {
-            dir,
+            dir: Mutex::new(dir),
             state: Mutex::new(State {
                 current,
                 open: None,
                 past,
             }),
         }
+    }
+
+    fn dir(&self) -> Option<PathBuf> {
+        self.dir.lock().unwrap().clone()
+    }
+
+    /// Save sessions in another folder from now on, with a copy of the past ones.
+    pub fn move_to(&self, new: PathBuf) -> std::io::Result<()> {
+        std::fs::create_dir_all(&new)?;
+        if let Some(old) = self.dir() {
+            for s in &self.state.lock().unwrap().past {
+                let (from, to) = (old.join(file_name(&s.id)), new.join(file_name(&s.id)));
+                if !to.exists() {
+                    let _ = std::fs::copy(from, to);
+                }
+            }
+        }
+        *self.dir.lock().unwrap() = Some(new);
+        self.save();
+        Ok(())
     }
 
     /// Add one second of traffic. Returns true when a minute was completed (time to save).
@@ -190,14 +210,14 @@ impl Sessions {
         if !id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let mut s = load(&self.dir.as_ref()?.join(file_name(id)))?;
+        let mut s = load(&self.dir()?.join(file_name(id)))?;
         s.summary.current = false;
         Some(s)
     }
 
     /// Save the current session to disk.
     pub fn save(&self) {
-        let Some(dir) = &self.dir else { return };
+        let Some(dir) = self.dir() else { return };
         let s = self.current();
         let path = dir.join(file_name(&s.summary.id));
         let tmp = path.with_extension("json.tmp");

@@ -30,7 +30,7 @@ use crate::upstream::Upstream;
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 
-const PROCESSED_BY: &str = "x-lancache-processed-by";
+pub(crate) const PROCESSED_BY: &str = "x-lancache-processed-by";
 const CACHE_STATUS: &str = "x-lancache-status";
 const SERVER_NAME: &str = concat!("lancache-rs/", env!("CARGO_PKG_VERSION"));
 /// How many slices of one response are fetched from the CDN at the same time.
@@ -58,6 +58,8 @@ pub struct Proxy {
     cache: Arc<Cache>,
     client: reqwest::Client,
     stats: Arc<Stats>,
+    /// Set once another proxy has taken over this one's listener.
+    retired: tokio::sync::watch::Sender<bool>,
 }
 
 /// A client's Range header.
@@ -447,10 +449,18 @@ impl Proxy {
             cache,
             client,
             stats,
+            retired: tokio::sync::watch::Sender::new(false),
         })
     }
 
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    /// Called when a proxy with new settings takes over: downloads in progress finish, then
+    /// their connections close, so clients reconnect to the new one.
+    pub fn retire(&self) {
+        self.retired.send_replace(true);
+    }
+
+    pub async fn serve(self: Arc<Self>, listener: impl Into<Arc<TcpListener>>) -> Result<()> {
+        let listener = listener.into();
         if self.access_log.is_some() {
             let this = Arc::downgrade(&self);
             tokio::spawn(async move {
@@ -480,18 +490,31 @@ impl Proxy {
             let _ = stream.set_nodelay(true);
             let local = stream.local_addr().unwrap_or(peer);
             let this = self.clone();
+            let mut retired = self.retired.subscribe();
             tokio::spawn(async move {
                 let svc = service_fn(move |req| this.clone().handle(req, peer, local));
-                if let Err(e) = hyper::server::conn::http1::Builder::new()
+                let conn = hyper::server::conn::http1::Builder::new()
                     .timer(hyper_util::rt::TokioTimer::new())
                     // Drop connections that never finish sending their headers.
                     .header_read_timeout(Duration::from_secs(30))
                     .keep_alive(true)
                     // Steam pipelines chunk requests; send replies in batches, like nginx.
                     .pipeline_flush(true)
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await
-                {
+                    .serve_connection(TokioIo::new(stream), svc);
+                tokio::pin!(conn);
+                let res = tokio::select! {
+                    biased;
+                    res = conn.as_mut() => Some(res),
+                    _ = async { retired.wait_for(|r| *r).await.is_ok() } => None,
+                };
+                let res = match res {
+                    Some(res) => res,
+                    None => {
+                        conn.as_mut().graceful_shutdown();
+                        conn.await
+                    }
+                };
+                if let Err(e) = res {
                     debug!(%peer, "http connection ended: {e}");
                 }
             });

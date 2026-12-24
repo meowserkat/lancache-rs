@@ -4,6 +4,25 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.17] - 2026-12-24
+
+### Added
+- Admin login. Client addresses, hostnames and URLs are only shown, and only sent, to a
+  logged-in admin. The first password is set on the cache PC itself, on the admin page or with
+  `lancache set-password`.
+- Settings on the admin page: cache folder, upstream DNS servers, cache IP and listening
+  address. They apply without a restart and without cutting off downloads, and a change that
+  doesn't work is undone.
+- `lancache allow-folder <folder>` (Linux) lets the service keep its cache on another disk.
+
+### Changed
+- The time range is a drop-down list: 5 min, 15 min, 1, 3, 6, 12, 24, 48, 72 and 168 hr. The
+  dashboard's history now covers a week and survives a restart.
+
+### Security
+- The admin page refuses requests that come through the cache itself, for example by a
+  redirect from a web server.
+
 ## [0.0.15] - 2026-12-24
 
 ### Changed

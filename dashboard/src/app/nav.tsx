@@ -4,6 +4,7 @@ import {
   RiDashboardLine,
   RiExchangeLine,
   RiGlobalLine,
+  RiLockLine,
   RiFileListLine,
   RiHistoryLine,
   RiServerLine,
@@ -21,6 +22,7 @@ export const SECTIONS: { id: string; label: string; icon: RemixiconComponentType
   { id: "requests", label: "Requests", icon: RiFileListLine },
   { id: "dns", label: "DNS", icon: RiGlobalLine },
   { id: "system", label: "System", icon: RiServerLine },
+  { id: "admin", label: "Admin", icon: RiLockLine },
 ];
 
 /** The section at the top of the screen, just below the top bar. */

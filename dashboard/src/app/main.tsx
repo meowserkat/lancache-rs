@@ -12,23 +12,26 @@ import {
 } from "@remixicon/react";
 import { ThemeToggle } from "@/components/application/theme/theme-toggle";
 import { SegmentedControl, SegmentedControlItem } from "@/components/base/segmented-control/segmented-control";
-import { useLive, usePolled, type Minute, type Sample, type Session, type SessionDetail, type SystemInfo } from "./api";
+import { AdminPanel, LoginButton } from "./admin";
+import { MAX_SECONDS, useLive, useMinutes, usePolled, type AdminStatus, type Minute, type Sample, type Session, type SessionDetail, type SystemInfo } from "./api";
 import "./app.css";
 import type { Domain } from "./buckets";
 import { Gauge, TimeChart, type Series } from "./charts";
 import { clock, dateTime, fmtBytes, fmtDuration, fmtNum, fmtRate, rateUnit, rateValue, type Units } from "./format";
+import { Select } from "./form";
 import { Sidebar } from "./nav";
 import { Card, RequestsTable, Section, ServicesTable, sessionEnd, SessionsTable, StatTile, SystemPanel } from "./panels";
 
+const HOUR = 3600;
 const WINDOWS = [
-  { secs: 300, label: "5 min" },
-  { secs: 900, label: "15 min" },
-  { secs: 3600, label: "1 hour" },
+  { secs: 300, label: "Last 5 min" },
+  { secs: 900, label: "Last 15 min" },
+  ...[1, 3, 6, 12, 24, 48, 72, 168].map((h) => ({ secs: h * HOUR, label: `Last ${h} hr` })),
 ];
 
 const TRAFFIC: Series<Sample>[] = [
-  { key: "cache", label: "From cache", tone: "cache", read: (s) => s.cache_bytes },
-  { key: "internet", label: "From internet", tone: "internet", read: (s) => s.internet_bytes, below: true },
+  { key: "cache", label: "From cache", tone: "cache", read: (s) => s.cache_bytes, peak: (s) => s.cache_peak },
+  { key: "internet", label: "From internet", tone: "internet", read: (s) => s.internet_bytes, peak: (s) => s.internet_peak, below: true },
 ];
 const INTERNET: Series<Sample>[] = [
   {
@@ -82,13 +85,28 @@ function App() {
   const units: Units = savedUnits === "bytes" ? "bytes" : "bits";
   const windowSecs = WINDOWS.find((w) => String(w.secs) === savedWindow)?.secs ?? 300;
 
-  const { data, failed } = useLive(windowSecs, live);
-  const sys = usePolled<SystemInfo>("api/system", 30_000, live);
+  const long = windowSecs > MAX_SECONDS;
+  // The current speed always comes from the seconds.
+  const { data, failed } = useLive(long ? 300 : windowSecs, live);
+  const minutes = useMinutes(windowSecs, live);
+  const [changes, setChanges] = useState(0);
+  const sys = usePolled<SystemInfo>(`api/system?${changes}`, 30_000, live);
+  const [logins, setLogins] = useState(0);
+  const status = usePolled<AdminStatus>(`api/admin?${logins}`, 15_000, true);
+  const admin = status?.logged_in ?? false;
+  const onLogin = () => {
+    setLogins((n) => n + 1);
+    // Fetches the request list again, with or without the PCs.
+    setLive(true);
+  };
   const sessions = usePolled<Session[]>("api/sessions", 5_000, live);
 
-  const series = data?.series ?? [];
-  const lastT = series.at(-1)?.t ?? Math.floor(Date.now() / 1000);
-  const domain = useMemo<Domain>(() => ({ t0: lastT - windowSecs + 1, t1: lastT, step: 1 }), [lastT, windowSecs]);
+  const seconds = data?.series ?? [];
+  const series = long ? minutes : seconds;
+  const step = long ? 60 : 1;
+  const now = seconds.at(-1)?.t ?? Math.floor(Date.now() / 1000);
+  const lastT = now - (now % step);
+  const domain = useMemo<Domain>(() => ({ t0: lastT - windowSecs + step, t1: lastT, step }), [lastT, windowSecs, step]);
   const scale = useMemo(() => (v: number) => rateValue(v, units), [units]);
 
   return (
@@ -108,17 +126,13 @@ function App() {
             <SegmentedControlItem id="bits">Mbit/s</SegmentedControlItem>
             <SegmentedControlItem id="bytes">MB/s</SegmentedControlItem>
           </SegmentedControl>
-          <SegmentedControl
-            aria-label="Time shown in the charts"
-            selectedKeys={[String(windowSecs)]}
-            onSelectionChange={(keys) => setWindow(String([...keys][0]))}
-          >
+          <Select aria-label="Time shown in the charts" className="h-9 bg-background-secondary-default" value={String(windowSecs)} onChange={setWindow}>
             {WINDOWS.map((w) => (
-              <SegmentedControlItem key={w.secs} id={String(w.secs)}>
+              <option key={w.secs} value={w.secs}>
                 {w.label}
-              </SegmentedControlItem>
+              </option>
             ))}
-          </SegmentedControl>
+          </Select>
           <button
             type="button"
             title="Pause or resume live updates"
@@ -128,6 +142,7 @@ function App() {
             {live ? <RiPauseLine className="size-4" aria-hidden /> : <RiPlayLine className="size-4" aria-hidden />}
             {live ? "Live" : "Paused"}
           </button>
+          <LoginButton admin={admin} onChange={onLogin} />
           <ThemeToggle appearance="segmented" />
         </header>
 
@@ -140,7 +155,7 @@ function App() {
           )}
           {data && (
             <>
-              <Overview series={series} stats={data.stats} sys={sys} units={units} />
+              <Overview seconds={seconds} series={series} stats={data.stats} sys={sys} units={units} />
               <Traffic series={series} domain={domain} units={units} scale={scale} />
               <Section
                 id="internet"
@@ -155,7 +170,7 @@ function App() {
               <Sessions sessions={sessions ?? []} units={units} scale={scale} live={live} />
               <Section id="requests" title="Requests">
                 <TimeChart title="HTTP requests" unit="requests/s" samples={series} domain={domain} series={REQUESTS} kind="bars" height={200} />
-                <RequestsTable requests={data.requests} />
+                <RequestsTable requests={data.requests} admin={admin} />
               </Section>
               <Section
                 id="dns"
@@ -167,6 +182,9 @@ function App() {
               <Section id="system" title="System">
                 {sys && <SystemPanel sys={sys} stats={data.stats} />}
               </Section>
+              <Section id="admin" title="Admin">
+                <AdminPanel status={status} onLogin={onLogin} onSaved={() => setChanges((n) => n + 1)} />
+              </Section>
             </>
           )}
         </main>
@@ -175,10 +193,10 @@ function App() {
   );
 }
 
-function Overview({ series, stats, sys, units }: { series: Sample[]; stats: NonNullable<ReturnType<typeof useLive>["data"]>["stats"]; sys: SystemInfo | null; units: Units }) {
-  const cacheNow = mean(series, 3, (s) => s.cache_bytes);
-  const internetNow = mean(series, 3, (s) => s.internet_bytes);
-  const peak = series.reduce((a, s) => Math.max(a, s.cache_bytes, s.internet_bytes), 1);
+function Overview({ seconds, series, stats, sys, units }: { seconds: Sample[]; series: Sample[]; stats: NonNullable<ReturnType<typeof useLive>["data"]>["stats"]; sys: SystemInfo | null; units: Units }) {
+  const cacheNow = mean(seconds, 3, (s) => s.cache_bytes);
+  const internetNow = mean(seconds, 3, (s) => s.internet_bytes);
+  const peak = [...series, ...seconds].reduce((a, s) => Math.max(a, s.cache_peak ?? s.cache_bytes, s.internet_peak ?? s.internet_bytes), 1);
   const answered = stats.hit_bytes + stats.miss_bytes > 0;
   const [used, usedUnit] = fmtBytes(stats.cache_size_bytes).split(" ");
   return (
@@ -205,7 +223,7 @@ function Overview({ series, stats, sys, units }: { series: Sample[]; stats: NonN
         <StatTile icon={RiFlashlightLine} label="Served from cache" value={fmtBytes(stats.hit_bytes)} note="Since start" />
         <StatTile icon={RiCloudLine} label="Pulled from internet" value={fmtBytes(stats.miss_bytes + stats.bypass_bytes + stats.https_bytes)} note="Since start, all kinds" />
         <StatTile icon={RiDownloadLine} label="Active downloads" value={String(stats.active_requests)} note="HTTP requests in progress" />
-        <StatTile icon={RiArrowUpDownLine} label="HTTP requests" value={stats.http_requests.toLocaleString()} note={`${fmtNum(mean(series, 10, (s) => s.requests))} per second now`} />
+        <StatTile icon={RiArrowUpDownLine} label="HTTP requests" value={stats.http_requests.toLocaleString()} note={`${fmtNum(mean(seconds, 10, (s) => s.requests))} per second now`} />
         <StatTile icon={RiTimeLine} label="Uptime" value={fmtDuration(stats.uptime_secs)} note={`Version ${stats.version}`} />
       </div>
     </Section>
@@ -217,7 +235,7 @@ const smallButton =
 
 function Traffic({ series, domain, units, scale }: { series: Sample[]; domain: Domain; units: Units; scale: (v: number) => number }) {
   const [asTable, setAsTable] = useState(false);
-  const total = (read: (s: Sample) => number) => fmtBytes(series.reduce((a, s) => a + read(s), 0));
+  const total = (read: (s: Sample) => number) => fmtBytes(series.reduce((a, s) => a + read(s) * (s.secs ?? 1), 0));
   return (
     <Section id="traffic" title="Traffic" intro="From cache is above the line, from internet below it, on the same scale. Hover for exact values, or click a name to hide it.">
       <TimeChart
@@ -248,7 +266,7 @@ function Traffic({ series, domain, units, scale }: { series: Sample[]; domain: D
                 <tbody className="tabular-nums">
                   {series.slice(-120).reverse().map((s) => (
                     <tr key={s.t}>
-                      <td>{clock(s.t)}</td>
+                      <td>{domain.step > 1 ? dateTime(s.t) : clock(s.t)}</td>
                       <td className="text-end!">{fmtRate(s.cache_bytes, units)}</td>
                       <td className="text-end!">{fmtRate(s.internet_bytes, units)}</td>
                     </tr>

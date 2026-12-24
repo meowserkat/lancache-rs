@@ -11,6 +11,10 @@ export interface Sample {
   dns_forwarded: number;
   dns_cache_hits: number;
   active_requests: number;
+  /** Per-minute samples only: seconds recorded, and the busiest one. */
+  secs?: number;
+  cache_peak?: number;
+  internet_peak?: number;
 }
 
 export interface Stats {
@@ -33,11 +37,12 @@ export interface Stats {
 
 export interface RequestRow {
   t: number;
-  client: string;
+  /** Which PC, and what it asked for: only sent to a logged-in admin. */
+  client?: string;
   service: string;
   method: string;
-  host: string;
-  path: string;
+  host?: string;
+  path?: string;
   status: number;
   cache: string;
   bytes: number;
@@ -86,7 +91,44 @@ export interface SessionDetail extends Session {
   minutes: Minute[];
 }
 
-async function getJSON<T>(url: string): Promise<T> {
+export interface AdminStatus {
+  logged_in: boolean;
+  password_set: boolean;
+  /** No password yet, and this browser runs on the cache machine. */
+  can_set_password: boolean;
+}
+
+export interface Settings {
+  cache_dir: string;
+  upstream_dns: string[];
+  cache_ip: string;
+  listen_ip: string | null;
+}
+
+export interface SettingsInfo {
+  current: Settings;
+  /** The values in lancache.toml. */
+  file: Settings;
+  local_ips: string[];
+}
+
+/** Sends JSON. Throws an Error with the server's explanation if it is refused. */
+export async function postJSON<T>(url: string, body: unknown): Promise<T> {
+  let r: Response;
+  try {
+    r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error("Can't reach the cache.");
+  }
+  const reply = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const text = String(reply.error ?? `Error ${r.status}`);
+    throw new Error(`${text[0].toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`);
+  }
+  return reply as T;
+}
+
+export async function getJSON<T>(url: string): Promise<T> {
   const r = await fetch(url, { cache: "no-store" });
   if (!r.ok) throw new Error(String(r.status));
   return r.json() as Promise<T>;
@@ -139,6 +181,45 @@ export function useLive(windowSecs: number, on: boolean) {
 
   usePoll(load, 1000, on);
   return { data, failed };
+}
+
+/** Longest time range that is shown per second. Longer ones are shown per minute. */
+export const MAX_SECONDS = 3600;
+
+/** Activity per minute, for time ranges over an hour. Values are averages per second. */
+export function useMinutes(windowSecs: number, on: boolean): Sample[] {
+  const [minutes, setMinutes] = useState<Sample[]>([]);
+  const kept = useRef<{ window: number; minutes: Sample[] }>({ window: 0, minutes: [] });
+  const load = useCallback(async () => {
+    try {
+      const old = kept.current.window === windowSecs ? kept.current.minutes : [];
+      const last = old.at(-1)?.t;
+      const want = last ? Math.min(windowSecs, Math.max(180, Math.floor(Date.now() / 1000) - last + 120)) : windowSecs;
+      const fresh = (await getJSON<Sample[]>(`api/series?seconds=${want}&step=60`)).map((m) => {
+        const n = m.secs || 1;
+        return {
+          ...m,
+          cache_bytes: m.cache_bytes / n,
+          internet_bytes: m.internet_bytes / n,
+          bypass_bytes: m.bypass_bytes / n,
+          https_bytes: m.https_bytes / n,
+          requests: m.requests / n,
+          dns_cached: m.dns_cached / n,
+          dns_forwarded: m.dns_forwarded / n,
+          dns_cache_hits: m.dns_cache_hits / n,
+        };
+      });
+      // The last minute was still being filled, so newer copies replace what is there.
+      const from = fresh[0]?.t ?? Infinity;
+      const all = [...old.filter((m) => m.t < from), ...fresh].slice(-windowSecs / 60);
+      kept.current = { window: windowSecs, minutes: all };
+      setMinutes(all);
+    } catch {
+      // Keep showing what was loaded before.
+    }
+  }, [windowSecs]);
+  usePoll(load, 10_000, on && windowSecs > MAX_SECONDS);
+  return minutes;
 }
 
 /** Any other endpoint, polled. Errors are left to the banner that `useLive` drives. */

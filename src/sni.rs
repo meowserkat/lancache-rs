@@ -129,7 +129,8 @@ pub struct SniProxy {
 }
 
 impl SniProxy {
-    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+    pub async fn serve(self: Arc<Self>, listener: impl Into<Arc<TcpListener>>) -> Result<()> {
+        let listener = listener.into();
         loop {
             let (stream, peer) = match listener.accept().await {
                 Ok(v) => v,

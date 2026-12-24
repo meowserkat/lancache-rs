@@ -33,7 +33,7 @@ pub fn config_for(ip: Ipv4Addr) -> String {
 
 pub fn run(config_path: &Path, ip: Option<Ipv4Addr>, install_service: bool) -> Result<()> {
     let cfg = if config_path.exists() {
-        let cfg = Config::load(config_path)?;
+        let (_, _, cfg) = crate::store::Store::open(config_path)?;
         println!("Using the existing config: {}", config_path.display());
         cfg
     } else {
@@ -64,7 +64,12 @@ pub fn run(config_path: &Path, ip: Option<Ipv4Addr>, install_service: bool) -> R
     }
     println!();
     println!("lancache is set up.");
-    println!("  Dashboard:  http://127.0.0.1:9581/  (on this machine)");
+    println!(
+        "  Dashboard:  http://127.0.0.1:9581/  (on this machine; set an admin password there)"
+    );
+    if cfg!(unix) {
+        println!("              No browser here? Set it with: sudo lancache set-password");
+    }
     println!("  Cache IP:   {}", cfg.cache_ip);
     println!();
     println!("Next steps:");

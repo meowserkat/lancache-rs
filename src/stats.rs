@@ -5,10 +5,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Seconds of history kept for the dashboard charts.
 pub const HISTORY_SECS: usize = 3600;
+/// Minutes of history kept for the longer time ranges: a week.
+pub const HISTORY_MINUTES: usize = 7 * 24 * 60;
 /// Recent requests kept for the dashboard.
 pub const RECENT_REQUESTS: usize = 200;
 
@@ -82,9 +84,48 @@ pub struct Sample {
     pub active_requests: i64,
 }
 
+/// One minute of activity: the totals of its seconds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinuteSample {
+    /// Unix time of the minute's start.
+    pub t: u64,
+    /// Seconds recorded in this minute.
+    pub secs: u64,
+    pub cache_bytes: u64,
+    pub internet_bytes: u64,
+    pub bypass_bytes: u64,
+    pub https_bytes: u64,
+    pub requests: u64,
+    pub dns_cached: u64,
+    pub dns_forwarded: u64,
+    pub dns_cache_hits: u64,
+    /// Busiest second, bytes per second.
+    pub cache_peak: u64,
+    pub internet_peak: u64,
+}
+
+impl MinuteSample {
+    fn add(&mut self, s: &Sample) {
+        self.secs += 1;
+        self.cache_bytes += s.cache_bytes;
+        self.internet_bytes += s.internet_bytes;
+        self.bypass_bytes += s.bypass_bytes;
+        self.https_bytes += s.https_bytes;
+        self.requests += s.requests;
+        self.dns_cached += s.dns_cached;
+        self.dns_forwarded += s.dns_forwarded;
+        self.dns_cache_hits += s.dns_cache_hits;
+        self.cache_peak = self.cache_peak.max(s.cache_bytes);
+        self.internet_peak = self.internet_peak.max(s.internet_bytes);
+    }
+}
+
 #[derive(Debug, Default)]
 struct History {
     samples: VecDeque<Sample>,
+    /// The last one is still being filled.
+    minutes: VecDeque<MinuteSample>,
     last: Totals,
 }
 
@@ -242,6 +283,20 @@ impl Stats {
             h.samples.pop_front();
         }
         h.samples.push_back(sample);
+        let minute = now_unix - now_unix % 60;
+        // Also adds to the last minute if the clock was set back.
+        if h.minutes.back().is_none_or(|m| m.t < minute) {
+            if h.minutes.len() == HISTORY_MINUTES {
+                h.minutes.pop_front();
+            }
+            h.minutes.push_back(MinuteSample {
+                t: minute,
+                ..Default::default()
+            });
+        }
+        if let Some(m) = h.minutes.back_mut() {
+            m.add(&sample);
+        }
         sample
     }
 
@@ -250,6 +305,18 @@ impl Stats {
         let h = self.history.lock().unwrap();
         let skip = h.samples.len().saturating_sub(seconds);
         h.samples.iter().skip(skip).copied().collect()
+    }
+
+    /// The last `count` minutes, oldest first. The newest is still being filled.
+    pub fn minutes(&self, count: usize) -> Vec<MinuteSample> {
+        let h = self.history.lock().unwrap();
+        let skip = h.minutes.len().saturating_sub(count);
+        h.minutes.iter().skip(skip).copied().collect()
+    }
+
+    /// Put back minutes saved by an earlier run.
+    pub fn restore_minutes(&self, minutes: Vec<MinuteSample>) {
+        self.history.lock().unwrap().minutes = minutes.into();
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -311,6 +378,28 @@ mod tests {
         assert!((snap.hit_ratio - 0.75).abs() < 1e-9);
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
+    }
+
+    #[test]
+    fn minutes_add_up_and_continue_after_a_restart() {
+        let s = Stats::default();
+        s.restore_minutes(vec![MinuteSample {
+            t: 60,
+            secs: 10,
+            cache_bytes: 7,
+            ..Default::default()
+        }]);
+        s.hit("steam", 1000);
+        s.sample(118);
+        s.hit("steam", 500);
+        s.sample(119);
+        s.sample(120);
+        let m = s.minutes(10);
+        assert_eq!(m.len(), 2);
+        assert_eq!((m[0].t, m[0].secs), (60, 12));
+        assert_eq!((m[0].cache_bytes, m[0].cache_peak), (1507, 1000));
+        assert_eq!((m[1].t, m[1].secs), (120, 1));
+        assert_eq!(s.minutes(1)[0].t, 120);
     }
 
     #[test]

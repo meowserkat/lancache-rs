@@ -7,7 +7,7 @@ import type { ChartConfig } from "@/registry/ui/recharts-chart";
 import { ChartTooltip, ChartTooltipContent } from "@/registry/ui/recharts-tooltip";
 import { cx } from "@/utils/cx";
 import { bucketize, niceMax, timeTicks, type Domain } from "./buckets";
-import { clock, clockShort, day, fmtNum, fmtStep } from "./format";
+import { clock, clockShort, day, dayOrClock, fmtNum, fmtStep } from "./format";
 
 export type Tone = "cache" | "internet" | "other";
 const toneVar = (tone: Tone) => `var(--lc-${tone})`;
@@ -21,6 +21,8 @@ export interface Series<S> {
   label: string;
   tone: Tone;
   read: (sample: S) => number;
+  /** The highest value within a sample that is itself an average. */
+  peak?: (sample: S) => number | undefined;
   /** Drawn below the zero line. */
   below?: boolean;
 }
@@ -86,12 +88,13 @@ export function TimeChart<S extends { t: number }>({
   const legend = useMemo(
     () =>
       series.map((s) => {
-        const values = samples.filter((x) => x.t >= domain.t0 && x.t <= domain.t1).map((x) => scale(s.read(x)));
+        const inside = samples.filter((x) => x.t >= domain.t0 && x.t <= domain.t1);
+        const values = inside.map((x) => scale(s.read(x)));
         return {
           ...s,
           last: values.at(-1) ?? 0,
           mean: values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0,
-          max: values.reduce((a, b) => Math.max(a, b), 0),
+          max: inside.reduce((a, x) => Math.max(a, scale(s.peak?.(x) ?? s.read(x))), 0),
         };
       }),
     [samples, domain, series, scale],
@@ -182,7 +185,7 @@ const Plot = memo(function Plot({
     () => Object.fromEntries(series.map((s) => [s.key, { label: s.label, colors: { light: [toneVar(s.tone)] } }])),
     [series],
   );
-  const long = domain.t1 - domain.t0 > 2 * 86400;
+  const long = domain.t1 - domain.t0 > 12 * 3600;
   const ticks = timeTicks(domain, 6);
   const yTicks = bottom < 0 ? [...(bottom < -top / 2 ? [-top] : []), -top / 2, 0, top / 2, top] : [0, top / 4, top / 2, (top * 3) / 4, top];
 
@@ -221,7 +224,7 @@ const Plot = memo(function Plot({
     tick,
     dataKey: "t",
     ticks,
-    tickFormatter: (t: number) => (long ? day(t) : clockShort(t)),
+    tickFormatter: (t: number) => (long ? dayOrClock(t) : clockShort(t)),
   };
   const yAxis = {
     tick,

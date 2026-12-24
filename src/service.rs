@@ -18,6 +18,83 @@ pub fn systemd_unit(exe: &Path, config: &Path) -> String {
 }
 
 #[cfg(unix)]
+const UNIT_PATH: &str = "/etc/systemd/system/lancache.service";
+
+/// Whether the installed service uses this config file.
+#[cfg(unix)]
+pub fn installed_for(config: &Path) -> bool {
+    let config = config.canonicalize().unwrap_or(config.to_path_buf());
+    std::fs::read_to_string(UNIT_PATH)
+        .is_ok_and(|unit| unit.contains(&format!(" --config {} ", config.display())))
+}
+
+/// Whether a folder may be handed to the service.
+#[cfg(unix)]
+fn check_folder(dir: &Path) -> Result<()> {
+    use anyhow::bail;
+    let text = dir.to_str().unwrap_or("");
+    // It goes into a systemd unit, where other characters have a meaning.
+    let plain = |c: char| c.is_alphanumeric() || "/._-+@".contains(c);
+    if !dir.is_absolute() || !text.chars().all(plain) {
+        bail!("use a full path without spaces or special characters, like /mnt/games/lancache");
+    }
+    const SYSTEM: [&str; 15] = [
+        "bin", "boot", "dev", "etc", "home", "lib", "lib64", "proc", "root", "run", "sbin", "sys",
+        "tmp", "usr", "var",
+    ];
+    // These hold other things too, so only a folder inside them.
+    const SHARED: [&str; 4] = ["media", "mnt", "opt", "srv"];
+    let mut parts = text.split('/').filter(|p| !p.is_empty());
+    let top = parts.next().unwrap_or("");
+    let alone = parts.next().is_none();
+    if top.is_empty() || SYSTEM.contains(&top) || (alone && SHARED.contains(&top)) {
+        bail!(
+            "{} can't be used by the service; use a folder like /mnt/games/lancache",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Let the sandboxed service write to a folder outside `/var/cache/lancache`.
+#[cfg(unix)]
+pub fn allow_folder(dir: &Path) -> Result<()> {
+    use anyhow::{Context, bail};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    check_folder(dir)?;
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("creating {} (run with sudo)", dir.display()))?;
+    let dir = dir.canonicalize()?;
+    check_folder(&dir)?;
+    // The service's user only exists while it runs, but owns its default cache folder.
+    let owner = std::fs::metadata("/var/cache/lancache")
+        .context("install and start the service first: sudo lancache setup")?;
+    std::os::unix::fs::chown(&dir, Some(owner.uid()), Some(owner.gid()))
+        .with_context(|| format!("changing the owner of {} (run with sudo)", dir.display()))?;
+
+    let drop_in = Path::new("/etc/systemd/system/lancache.service.d/cache-folder.conf");
+    let mut text = std::fs::read_to_string(drop_in).unwrap_or_else(|_| "[Service]\n".into());
+    // "-": the service still starts when the disk is not there.
+    let line = format!("ReadWritePaths=-{}\n", dir.display());
+    if !text.contains(&line) {
+        text.push_str(&line);
+        std::fs::create_dir_all(drop_in.parent().unwrap())?;
+        std::fs::write(drop_in, text).with_context(|| format!("writing {}", drop_in.display()))?;
+    }
+    for args in [&["daemon-reload"][..], &["restart", SERVICE_NAME]] {
+        if !Command::new("systemctl").args(args).status()?.success() {
+            bail!("systemctl {} failed", args.join(" "));
+        }
+    }
+    println!(
+        "The service may now use {}. Pick it as the cache folder on the admin page.",
+        dir.display()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn install(config: &Path) -> Result<()> {
     use anyhow::{Context, bail};
     use std::process::Command;
@@ -25,7 +102,7 @@ pub fn install(config: &Path) -> Result<()> {
     let config = config
         .canonicalize()
         .with_context(|| format!("config file {} not found", config.display()))?;
-    let unit_path = Path::new("/etc/systemd/system/lancache.service");
+    let unit_path = Path::new(UNIT_PATH);
     std::fs::write(unit_path, systemd_unit(&exe, &config))
         .with_context(|| format!("writing {} (run with sudo)", unit_path.display()))?;
     // restart (not just start) so a reinstall after an upgrade runs the new program.
@@ -49,7 +126,7 @@ pub fn uninstall() -> Result<()> {
     let _ = Command::new("systemctl")
         .args(["disable", "--now", SERVICE_NAME])
         .status();
-    let unit_path = Path::new("/etc/systemd/system/lancache.service");
+    let unit_path = Path::new(UNIT_PATH);
     if unit_path.exists() {
         std::fs::remove_file(unit_path)?;
     }
@@ -84,7 +161,6 @@ mod windows {
     use windows_service::{define_windows_service, service_dispatcher};
 
     use super::SERVICE_NAME;
-    use crate::config::Config;
     use crate::server::App;
 
     static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -137,10 +213,9 @@ mod windows {
         let _ = handle.set_service_status(status(ServiceState::Running, 0));
         let result = (|| -> Result<()> {
             let path = CONFIG_PATH.get().context("no config path")?;
-            let cfg = Config::load(path)?;
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(async move {
-                App::new(cfg)
+                App::open(path)
                     .await?
                     .run(async move {
                         let _ = rx.await;
@@ -262,5 +337,26 @@ mod tests {
         let u = systemd_unit(Path::new("/opt/x/lancache"), Path::new("/srv/l.toml"));
         assert!(u.contains("ExecStart=/opt/x/lancache --config /srv/l.toml run"));
         assert!(u.contains("CAP_NET_BIND_SERVICE"));
+        assert!(u.contains("StateDirectory=lancache"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folders_for_the_service() {
+        for ok in ["/mnt/games", "/srv/lancache", "/data"] {
+            assert!(check_folder(Path::new(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "/",
+            "games",
+            "/etc/x",
+            "/home/me/games",
+            "/var/log",
+            "/mnt/a b",
+            "/mnt/a\nUser=root",
+            "/mnt/%h",
+        ] {
+            assert!(check_folder(Path::new(bad)).is_err(), "{bad}");
+        }
     }
 }
