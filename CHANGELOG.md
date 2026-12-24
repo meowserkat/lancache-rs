@@ -4,6 +4,15 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.16] - 2026-12-24
+
+### Changed
+- Forwarded DNS replies are now accepted only when their question matches the name and type
+  that was asked. Before, a reply was trusted on its transaction id and source address alone,
+  so an attacker sharing the LAN segment could race the real server with a forged answer and
+  poison the resolver cache for every client. The check runs only on the forwarding path
+  (names that aren't cached), so cached lookups and downloads are unaffected.
+
 ## [0.0.15] - 2026-12-24
 
 ### Changed
