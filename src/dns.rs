@@ -48,10 +48,22 @@ pub fn parse_query(pkt: &[u8]) -> Option<Question> {
     if is_response || opcode != 0 || qdcount != 1 {
         return None;
     }
+    let (name, qtype, end) = read_question(pkt)?;
+    Some(Question {
+        id,
+        name,
+        qtype,
+        end,
+    })
+}
+
+/// Read a single question starting at offset 12: (lowercased name, qtype, end offset).
+/// Ignores the header flags, so it also parses the question echoed back in a response.
+fn read_question(msg: &[u8]) -> Option<(String, u16, usize)> {
     let mut pos = 12;
     let mut labels: Vec<String> = Vec::new();
     loop {
-        let len = *pkt.get(pos)? as usize;
+        let len = *msg.get(pos)? as usize;
         pos += 1;
         if len == 0 {
             break;
@@ -59,21 +71,33 @@ pub fn parse_query(pkt: &[u8]) -> Option<Question> {
         if len & 0xc0 != 0 {
             return None; // compression pointers are not used in questions
         }
-        let label = pkt.get(pos..pos + len)?;
+        let label = msg.get(pos..pos + len)?;
         labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
         pos += len;
         if pos > 12 + 255 {
             return None;
         }
     }
-    let qtype = u16::from_be_bytes([*pkt.get(pos)?, *pkt.get(pos + 1)?]);
-    let _qclass = u16::from_be_bytes([*pkt.get(pos + 2)?, *pkt.get(pos + 3)?]);
-    Some(Question {
-        id,
-        name: labels.join("."),
-        qtype,
-        end: pos + 4,
-    })
+    let qtype = u16::from_be_bytes([*msg.get(pos)?, *msg.get(pos + 1)?]);
+    let _qclass = u16::from_be_bytes([*msg.get(pos + 2)?, *msg.get(pos + 3)?]);
+    Some((labels.join("."), qtype, pos + 4))
+}
+
+/// The single question (lowercased name, type) of a message, or `None` unless it carries
+/// exactly one question. Works on queries and on the question echoed in a response.
+fn single_question(msg: &[u8]) -> Option<(String, u16)> {
+    if msg.len() < 12 || u16::from_be_bytes([msg[4], msg[5]]) != 1 {
+        return None;
+    }
+    read_question(msg).map(|(name, qtype, _)| (name, qtype))
+}
+
+/// Whether a forwarded reply actually answers the question we asked (same name and type), not
+/// merely a packet whose transaction id matches. This rejects spoofed replies that guess the
+/// id but not the question. A query we could not read a single question from (rare and
+/// non-standard) keeps the looser id-and-source check, so forwarding still works for it.
+fn reply_answers(expected: &Option<(String, u16)>, resp: &[u8]) -> bool {
+    expected.is_none() || single_question(resp).as_ref() == expected.as_ref()
 }
 
 /// Build an answer pointing `q` at `ips`. Non-A queries get an empty (NODATA) answer so that
@@ -241,6 +265,7 @@ impl DnsServer {
     /// Ask every upstream server at once and return the first answer.
     async fn forward_udp(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         self.stats.dns_forwarded();
+        let expected = single_question(pkt);
         let mut socks = Vec::new();
         for v6 in [false, true] {
             let servers: Vec<SocketAddr> = self
@@ -264,6 +289,7 @@ impl DnsServer {
             socks.push((sock, servers));
         }
         let wait = async {
+            let expected = &expected;
             let mut tasks = futures_util::stream::FuturesUnordered::new();
             for (sock, servers) in &socks {
                 tasks.push(async move {
@@ -271,11 +297,14 @@ impl DnsServer {
                     loop {
                         match sock.recv_from(&mut buf).await {
                             Ok((n, from))
-                                if n >= 12 && buf[0..2] == pkt[0..2] && servers.contains(&from) =>
+                                if n >= 12
+                                    && buf[0..2] == pkt[0..2]
+                                    && servers.contains(&from)
+                                    && reply_answers(expected, &buf[..n]) =>
                             {
                                 return Some(buf[..n].to_vec());
                             }
-                            Ok(_) => continue, // stray or spoofed packet
+                            Ok(_) => continue, // stray, spoofed, or mismatched reply
                             // Windows reports ICMP "port unreachable" from one server as an
                             // error; keep waiting for the others.
                             Err(_) => continue,
@@ -303,6 +332,7 @@ impl DnsServer {
 
     async fn forward_tcp(&self, pkt: &[u8]) -> Option<Vec<u8>> {
         self.stats.dns_forwarded();
+        let expected = single_question(pkt);
         for server in &self.upstream {
             let res = timeout(UPSTREAM_TIMEOUT, async {
                 let mut s = TcpStream::connect(*server).await?;
@@ -314,10 +344,13 @@ impl DnsServer {
                 std::io::Result::Ok(buf)
             })
             .await;
-            if let Ok(Ok(buf)) = res {
-                return Some(buf);
+            match res {
+                Ok(Ok(buf)) if reply_answers(&expected, &buf) => return Some(buf),
+                Ok(Ok(_)) => {
+                    debug!(%server, "dns: tcp reply did not match the question; ignoring")
+                }
+                _ => debug!(%server, "dns: upstream did not answer over tcp"),
             }
-            debug!(%server, "dns: upstream did not answer over tcp");
         }
         let name = parse_query(pkt).map(|q| q.name).unwrap_or_default();
         warn!(%name, upstream = ?self.upstream, "dns: no answer from upstream DNS over tcp");
@@ -500,5 +533,44 @@ pub mod tests {
         let r = DnsServer::servfail(&p).unwrap();
         assert_eq!(r[3] & 0x0f, RCODE_SERVFAIL);
         assert_eq!(&r[12..], &p[12..]);
+    }
+
+    #[test]
+    fn forwarded_reply_must_match_the_question() {
+        let q = query(0x4242, "cdn.steam.test", TYPE_A);
+        let expected = single_question(&q);
+        assert!(expected.is_some());
+
+        // A real upstream reply echoes the same question (QR bit set).
+        let mut good = q.clone();
+        good[2] |= 0x80;
+        assert!(reply_answers(&expected, &good));
+
+        // A spoofed reply with the same transaction id but a different name is rejected,
+        // even though its id matches ours.
+        let mut wrong_name = query(0x4242, "evil.test", TYPE_A);
+        wrong_name[2] |= 0x80;
+        assert!(!reply_answers(&expected, &wrong_name));
+
+        // Same name, different type: also rejected.
+        let mut wrong_type = query(0x4242, "cdn.steam.test", 28);
+        wrong_type[2] |= 0x80;
+        assert!(!reply_answers(&expected, &wrong_type));
+
+        // Case differences in the echoed name do not cause a false reject.
+        let mut mixed_case = query(0x4242, "CDN.Steam.Test", TYPE_A);
+        mixed_case[2] |= 0x80;
+        assert!(reply_answers(&expected, &mixed_case));
+    }
+
+    #[test]
+    fn non_standard_query_keeps_the_looser_check() {
+        // A packet without exactly one question has no expected question, so forwarding
+        // falls back to the id-and-source check and reply_answers never rejects.
+        let mut p = query(1, "a.b", TYPE_A);
+        p[4] = 0;
+        p[5] = 0; // qdcount 0
+        assert!(single_question(&p).is_none());
+        assert!(reply_answers(&single_question(&p), &[0u8; 12]));
     }
 }
