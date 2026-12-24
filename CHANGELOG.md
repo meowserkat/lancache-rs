@@ -23,6 +23,15 @@ roadmap bumps the patch number and gets a `v0.0.x` git tag.
 - The admin page refuses requests that come through the cache itself, for example by a
   redirect from a web server.
 
+## [0.0.16] - 2026-12-24
+
+### Changed
+- Forwarded DNS replies are now accepted only when their question matches the name and type
+  that was asked. Before, a reply was trusted on its transaction id and source address alone,
+  so an attacker sharing the LAN segment could race the real server with a forged answer and
+  poison the resolver cache for every client. The check runs only on the forwarding path
+  (names that aren't cached), so cached lookups and downloads are unaffected.
+
 ## [0.0.15] - 2026-12-24
 
 ### Changed
