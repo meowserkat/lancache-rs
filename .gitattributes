@@ -1,0 +1,3 @@
+# Built by dashboard/, checked by CI. Same line endings everywhere, so the check is exact.
+src/dashboard.html text eol=lf linguist-generated
+dashboard/THIRD-PARTY-LICENSES.txt -text linguist-generated

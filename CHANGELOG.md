@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.15] - 2026-12-24
+
+### Changed
+- New look for the admin page, built with [Evil Charts](https://evilcharts.com/) and
+  [Board UI](https://www.boardui.com/): new gauges, charts, cards and tables, a sidebar with
+  icons, and a light theme next to the dark one. It shows the same information as before,
+  past points on the graphs still never change, and it still loads nothing from the internet.
+- Each graph shows its current, average and highest value above it. Click a name to hide it.
+- The admin page now fits phone screens.
+
+### Added
+- `THIRD-PARTY-LICENSES.txt` in the downloads, for the software the admin page is built with.
+
 ## [0.0.14] - 2026-12-23
 
 ### Changed

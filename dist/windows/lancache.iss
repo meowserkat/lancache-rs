@@ -32,6 +32,7 @@ Source: "..\..\target\release\lancache.exe"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\dashboard\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\lan-party-checklist.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

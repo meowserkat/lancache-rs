@@ -375,7 +375,7 @@ async fn serve_stats(listener: TcpListener, info: Arc<AdminInfo>) -> Result<()> 
                             .header("referrer-policy", "no-referrer")
                             .header(
                                 "content-security-policy",
-                                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+                                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src data:; frame-ancestors 'none'",
                             )
                             .body(Full::new(body))
                             .unwrap(),

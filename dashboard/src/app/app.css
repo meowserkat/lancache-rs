@@ -1,0 +1,58 @@
+@import "../styles/globals.css";
+
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
+}
+
+/* Chart colors: one per kind of traffic, the same on every chart. Checked for contrast
+ * and for color blindness on the card color of each theme. */
+:root {
+  --font-inter: "Inter Variable";
+  --lc-cache: #2a78d6;
+  --lc-internet: #d95926;
+  --lc-other: #0f8f66;
+  --color-text-tertiary: var(--color-text-secondary);
+}
+.dark {
+  --lc-cache: #338ced;
+  --lc-internet: #e76624;
+  --lc-other: #00a888;
+  /* A step lighter than Board UI's dark theme, so small text stays easy to read. */
+  --color-text-secondary: var(--color-neutral-400);
+  --color-text-tertiary: var(--color-neutral-400);
+}
+
+/* The color names Evil Charts uses, taken from Board UI's theme. */
+@theme inline {
+  --color-background: var(--color-background-primary-default);
+  --color-foreground: var(--color-text-primary);
+  --color-primary: var(--color-text-primary);
+  --color-muted: var(--color-background-tertiary-default);
+  --color-muted-foreground: var(--color-text-secondary);
+  --color-border: var(--color-separator-border);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Long tables scroll inside their card with the header kept in view. */
+.lc-scroll {
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-background-quaternary-default) transparent;
+}
+.lc-scroll th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
