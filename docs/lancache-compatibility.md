@@ -48,12 +48,12 @@ and where lancache-rs implements it.
 | WSUS `authrootstl.cab`, `pinrulesstl.cab`, `disallowedcertstl.cab` never cached | Same |
 | `?nocache=1` bypasses the cache | Same |
 | Debug headers `X-Upstream-Cache-Status`, `X-Clacks-Overhead` | Same |
-| Access log `/data/logs/access.log` in `cachelog` format | `<cache_dir>/logs/access.log`, same format (`access_log` to change) |
+| Access log `/data/logs/access.log` in `cachelog` format | `<cache_dir>/logs/access.log`, same format, written when a request ends, with the bytes sent (`access_log` to change). `HIT` or `MISS` is about the first slice of the request, as with nginx |
 | `CACHE_DISK_SIZE` (LRU pruning) | `cache_max_size_gb` |
 | `MIN_FREE_DISK` (default 10g) | `cache_min_free_gb` (default 10) |
 | `proxy_max_temp_file_size 40960m` | No limit |
 | nginx keeps the cache index and LRU order in memory (`keys_zone`) | Download metadata kept in memory; last-used time written to disk at most every 10 minutes per download; cache size tracked as it grows, full disk walk only at startup, every 6 hours, or when a limit is reached |
-| HTTP/1.1 keep-alive and pipelining (Steam pipelines chunk requests) | Same; pipelined replies are flushed together |
+| HTTP/1.1 keep-alive and pipelining (Steam pipelines chunk requests) | Same |
 | `access_log ... buffer` | access.log buffered and written once a second |
 | Metrics on :8080 `/nginx_status` | Netdata-style admin dashboard on :9581: live traffic from cache vs from internet, per-service split, request list, DNS. JSON at `/api/stats`, `/api/series`, `/api/requests`, `/api/system` |
 

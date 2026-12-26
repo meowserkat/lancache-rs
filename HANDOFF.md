@@ -30,15 +30,18 @@ does, so Steam, Epic, Battle.net and Windows updates download once per LAN party
   - 0.0.17 as an installed service on Linux.
 - The automated tests use a simulated CDN and DNS server, not real ones.
 
-## Known problems
+## Fixed in 0.0.18 (not released yet)
 
-- **Active downloads** on the dashboard drops to 0 while files are still being sent: `handle` in
-  `src/proxy.rs` finishes a request once its headers are ready, not its body.
-- `access.log` and the request list have the same cause: they record the full file size even if the
-  download was cut off, and `HIT` or `MISS` doesn't describe the whole file. The dashboard's
-  byte totals were correct in testing, so use those to measure savings.
-- The Windows service has no recovery action, so Windows won't restart it after a crash. The Linux
-  service has `Restart=on-failure`.
+- Whole files were read into memory for PCs slower than the disk, because of hyper's `pipeline_flush`.
+  That also made **Active downloads** drop to 0 early. It is off now. To keep the speed on Windows,
+  `ClientStream` in `src/net.rs` uses a 4 MB send buffer and 128 KiB writes. Measured on one PC
+  against 0.0.17: six downloads at once are the same (about 34 Gbit/s), but a single one drops from
+  about 14 to 3.5 Gbit/s. That only matters on 10 Gbit/s networks. More prefetch, a bigger buffer or
+  smaller writes didn't clearly help. Speed on Linux wasn't measured.
+- `access.log` and the request list record the bytes sent, when the request ends. `HIT` or `MISS` is
+  still about the first slice only, as in lancache, so measure savings with the dashboard's totals.
+- The Windows service restarts after a crash. Check it on the cache PC after upgrading with
+  `sc qfailure lancache`: it should list three restarts.
 
 ## Architecture decisions
 
@@ -76,7 +79,8 @@ Checking that DNS replies match the question was the one fix requested (0.0.16).
    The second should show as **from cache**. Do the same with a Steam game. Don't use the cache PC:
    it always gets the real addresses, so its downloads skip the cache.
    If it fails, run `lancache diagnose` and check the last 20 lines of `<cache_dir>/logs/access.log`.
-3. Release 0.0.18 with fixes for the known problems above.
+3. Merge 0.0.18, which publishes it, and install it on the cache PC before an event: 0.0.17 can run out of memory
+   with slow PCs.
 4. Before an event, finish [docs/lan-party-checklist.md](docs/lan-party-checklist.md). The cache PC's own
    items pass. Still to do: the router (step 1), pre-filling the games, and a check from a guest PC.
    Only Party Animals and Banana are stored so far.

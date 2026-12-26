@@ -153,8 +153,10 @@ mod windows {
 
     use anyhow::{Context, Result};
     use windows_service::service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl,
+        ServiceControlAccept, ServiceErrorControl, ServiceExitCode, ServiceFailureActions,
+        ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+        ServiceType,
     };
     use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -240,6 +242,22 @@ mod windows {
             .status();
     }
 
+    /// Have Windows start the service again when it crashes or stops with an error: after 5 and
+    /// 10 seconds, then every minute. A normal stop is left alone.
+    fn restart_on_failure(service: &Service) -> windows_service::Result<()> {
+        let restart = |secs| ServiceAction {
+            action_type: ServiceActionType::Restart,
+            delay: Duration::from_secs(secs),
+        };
+        service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![restart(5), restart(10), restart(60)]),
+        })?;
+        service.set_failure_actions_on_non_crash_failures(true)
+    }
+
     pub fn install(config: &Path) -> Result<()> {
         let exe = std::env::current_exe()?;
         let config = config
@@ -284,6 +302,7 @@ mod windows {
         service.set_description(
             "Caches Steam, Epic, Battle.net and Windows Update downloads for the LAN.",
         )?;
+        restart_on_failure(&service).context("setting the service to restart after a crash")?;
         let program = format!("program={}", exe.display());
         firewall(&["delete", "rule", "name=lancache"]);
         firewall(&[
@@ -325,6 +344,55 @@ mod windows {
         firewall(&["delete", "rule", "name=lancache"]);
         println!("Removed the lancache service. The cache directory was left in place.");
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Uses a service of its own that is never started. Needs an Administrator, as on CI.
+        #[test]
+        fn service_restarts_after_a_crash() {
+            let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
+            let Ok(manager) = ServiceManager::local_computer(None::<&str>, access) else {
+                eprintln!("skipped: not an Administrator");
+                return;
+            };
+            let name = format!("lancache-test-{}", std::process::id());
+            let info = ServiceInfo {
+                name: name.clone().into(),
+                display_name: name.into(),
+                service_type: ServiceType::OWN_PROCESS,
+                start_type: ServiceStartType::OnDemand,
+                error_control: ServiceErrorControl::Normal,
+                executable_path: std::env::current_exe().unwrap(),
+                launch_arguments: vec![],
+                dependencies: vec![],
+                account_name: None,
+                account_password: None,
+            };
+            let access = ServiceAccess::CHANGE_CONFIG
+                | ServiceAccess::QUERY_CONFIG
+                | ServiceAccess::START
+                | ServiceAccess::DELETE;
+            let service = manager.create_service(&info, access).unwrap();
+            let set = restart_on_failure(&service);
+            let actions = service.get_failure_actions();
+            let on_error = service.get_failure_actions_on_non_crash_failures();
+            service.delete().unwrap();
+
+            set.unwrap();
+            let delays: Vec<_> = actions
+                .unwrap()
+                .actions
+                .unwrap()
+                .iter()
+                .map(|a| (a.action_type, a.delay.as_secs()))
+                .collect();
+            let restart = ServiceActionType::Restart;
+            assert_eq!(delays, [(restart, 5), (restart, 10), (restart, 60)]);
+            assert!(on_error.unwrap());
+        }
     }
 }
 

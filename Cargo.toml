@@ -1,6 +1,6 @@
 [package]
 name = "lancache-rs"
-version = "0.0.17"
+version = "0.0.18"
 edition = "2024"
 rust-version = "1.88"
 description = "LAN party download cache for Steam, Epic, Battle.net and Windows Update"
@@ -38,6 +38,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "chrono"] }
 
 [target."cfg(windows)".dependencies]
+socket2 = "0.6.7"
 windows-service = "0.8.1"
 
 [dev-dependencies]

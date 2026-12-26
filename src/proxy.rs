@@ -7,7 +7,9 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,7 +18,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::UnsyncBoxBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
@@ -366,12 +368,98 @@ fn reqwest_to_hyper(
         .unwrap_or_else(|_| full(StatusCode::BAD_GATEWAY, "bad upstream response"))
 }
 
-/// Marks a request finished when the response body is dropped.
-struct ActiveGuard(Arc<Stats>);
+/// One request, recorded when it ends: once its response has been sent, or the client went
+/// away. Until then it counts as active.
+struct Finish {
+    proxy: Arc<Proxy>,
+    started: std::time::Instant,
+    /// Everything but the time, size and duration, which are only known at the end.
+    entry: RequestEntry,
+    path: String,
+    version: http::Version,
+    range: String,
+    referer: String,
+    user_agent: String,
+    forwarded_for: String,
+}
 
-impl Drop for ActiveGuard {
+impl Finish {
+    fn record(&mut self, bytes: u64) {
+        let mut e = self.entry.clone();
+        e.t = now_secs();
+        e.bytes = bytes;
+        e.ms = self.started.elapsed().as_millis() as u64;
+        let (service, client, method, host) = (&e.service, &e.client, &e.method, &e.host);
+        let (status, cache, path, range) = (e.status, &e.cache, &self.path, &self.range);
+        // Per-request console lines are at debug level: a busy LAN party makes thousands a
+        // second, and the Windows console is slow. access.log keeps every request.
+        debug!(
+            target: "lancache::access",
+            "[{service}] {client} {method} http://{host}{path} {status} {cache} {bytes}B range={range:?} {}ms",
+            e.ms
+        );
+        if let Some(log) = &self.proxy.access_log {
+            // lancache's "cachelog" format, so log tools made for lancache can read it.
+            let dash = |s: &str| {
+                if s.is_empty() {
+                    "-".to_string()
+                } else {
+                    s.to_string()
+                }
+            };
+            log.write(&format!(
+                "[{service}] {client} / {} - - [{}] \"{method} {path} {:?}\" {status} {bytes} \"{}\" \"{}\" \"{cache}\" \"{host}\" \"{range}\"\n",
+                dash(&self.forwarded_for),
+                nginx_time(std::time::SystemTime::now()),
+                self.version,
+                dash(&self.referer),
+                dash(&self.user_agent),
+            ));
+        }
+        if cache != "-" || status != 204 {
+            self.proxy.stats.record_request(e);
+        }
+        self.proxy.stats.request_finished();
+    }
+}
+
+/// A response body that counts what is sent and records the request when it is dropped, which
+/// the server does after the last byte or when the client goes away.
+struct TrackedBody {
+    inner: Body,
+    sent: u64,
+    finish: Finish,
+}
+
+impl hyper::body::Body for TrackedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref()
+        {
+            self.sent += data.len() as u64;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TrackedBody {
     fn drop(&mut self) {
-        self.0.request_finished();
+        self.finish.record(self.sent);
     }
 }
 
@@ -487,8 +575,8 @@ impl Proxy {
                 debug!(%peer, "http: refused a client outside the LAN");
                 continue;
             }
-            let _ = stream.set_nodelay(true);
             let local = stream.local_addr().unwrap_or(peer);
+            let stream = crate::net::ClientStream::new(stream);
             let this = self.clone();
             let mut retired = self.retired.subscribe();
             tokio::spawn(async move {
@@ -498,8 +586,8 @@ impl Proxy {
                     // Drop connections that never finish sending their headers.
                     .header_read_timeout(Duration::from_secs(30))
                     .keep_alive(true)
-                    // Steam pipelines chunk requests; send replies in batches, like nginx.
-                    .pipeline_flush(true)
+                    // Don't turn on pipeline_flush: hyper then reads whole files into memory
+                    // for clients that are slower than the disk.
                     .serve_connection(TokioIo::new(stream), svc);
                 tokio::pin!(conn);
                 let res = tokio::select! {
@@ -553,61 +641,35 @@ impl Proxy {
             .filter(|s| *s != "HEARTBEAT")
             .unwrap_or("-")
             .to_string();
-        let path_q = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let bytes = resp
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .or_else(|| {
-                use hyper::body::Body as _;
-                resp.body().size_hint().exact().map(|n| n.to_string())
-            })
-            .unwrap_or_else(|| "0".to_string());
-        let status = resp.status().as_u16();
-        if cache != "-" || status != 204 {
-            self.stats.record_request(RequestEntry {
-                t: now_secs(),
+        let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let finish = Finish {
+            started,
+            entry: RequestEntry {
+                t: 0,
                 client: peer.ip().to_string(),
-                service: identifier.clone(),
+                service: identifier,
                 method: method.to_string(),
-                host: host.clone(),
-                path: path_q.chars().take(300).collect(),
-                status,
-                cache: cache.clone(),
-                bytes: bytes.parse().unwrap_or(0),
-                ms: started.elapsed().as_millis() as u64,
-            });
-        }
-        // Per-request console lines are at debug level: a busy LAN party makes thousands a
-        // second, and the Windows console is slow. access.log keeps every request.
-        debug!(
-            target: "lancache::access",
-            "[{identifier}] {} {method} http://{host}{path_q} {} {cache} {bytes}B range={range:?} {}ms",
-            peer.ip(),
-            resp.status().as_u16(),
-            started.elapsed().as_millis()
-        );
-        if let Some(log) = &self.access_log {
-            // lancache's "cachelog" format, so log tools made for lancache can read it.
-            let line = format!(
-                "[{identifier}] {} / {} - - [{}] \"{method} {path_q} {version:?}\" {} {bytes} \"{}\" \"{}\" \"{cache}\" \"{host}\" \"{range}\"\n",
-                peer.ip(),
-                if xff.is_empty() { "-" } else { &xff },
-                nginx_time(std::time::SystemTime::now()),
-                resp.status().as_u16(),
-                if referer.is_empty() { "-" } else { &referer },
-                if ua.is_empty() { "-" } else { &ua },
-            );
-            log.write(&line);
-        }
-        // The request stays "active" until its body has been sent or the client went away.
-        let guard = ActiveGuard(self.stats.clone());
-        Ok(resp.map(move |b| {
-            BodyExt::boxed_unsync(b.map_frame(move |f| {
-                let _ = &guard;
-                f
-            }))
+                host,
+                path: path.chars().take(300).collect(),
+                status: resp.status().as_u16(),
+                cache,
+                bytes: 0,
+                ms: 0,
+            },
+            path: path.to_string(),
+            version,
+            range,
+            referer,
+            user_agent: ua,
+            forwarded_for: xff,
+            proxy: self,
+        };
+        Ok(resp.map(|inner| {
+            BodyExt::boxed_unsync(TrackedBody {
+                inner,
+                sent: 0,
+                finish,
+            })
         }))
     }
 

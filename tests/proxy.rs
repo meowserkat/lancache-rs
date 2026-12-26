@@ -20,6 +20,8 @@ use lancache_rs::upstream::Upstream;
 use tokio::net::TcpListener;
 
 const SIZE: usize = 3 * 1024 * 1024 + 512 * 1024 + 123;
+/// Size of `/big/file`, which is all zeros.
+const BIG: usize = 64 * 1024 * 1024;
 
 fn content() -> Vec<u8> {
     (0..SIZE).map(|i| ((i * 7 + i / 251) % 256) as u8).collect()
@@ -75,6 +77,16 @@ async fn cdn_handle(
             }
             None => full(200, Bytes::copy_from_slice(&data)),
         },
+        "/big/file" => {
+            let (a, b) = range.unwrap();
+            let b = b.min(BIG - 1);
+            let mut r = full(206, Bytes::from(vec![0; b - a + 1]));
+            r.headers_mut().insert(
+                "content-range",
+                format!("bytes {a}-{b}/{BIG}").parse().unwrap(),
+            );
+            r
+        }
         "/norange/file" => full(200, Bytes::copy_from_slice(&data)),
         "/redirect/file" => Response::builder()
             .status(302)
@@ -219,18 +231,8 @@ async fn second_download_comes_from_cache() {
     let snap = h.stats.snapshot();
     assert_eq!(snap.miss_bytes, SIZE as u64);
     assert_eq!(snap.hit_bytes, SIZE as u64);
-    // The server drops a finished response body just after the client has read it.
-    for _ in 0..100 {
-        if h.stats.snapshot().active_requests == 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        h.stats.snapshot().active_requests,
-        0,
-        "finished downloads are no longer active"
-    );
+    all_finished(&h).await;
+    let snap = h.stats.snapshot();
     assert_eq!(snap.services["testcdn"].requests, 2);
     // The dashboard's request list, newest first.
     let recent = h.stats.recent_requests();
@@ -510,4 +512,101 @@ async fn whoami() {
     let text = r.text().await.unwrap();
     assert!(text.starts_with("remote_addr: 127.0.0.1:"), "{text}");
     assert!(text.contains("(cdn.test)"));
+}
+
+/// Wait until the server has finished every request: it does so just after the client has
+/// read the last byte.
+async fn all_finished(h: &Harness) {
+    for _ in 0..500 {
+        if h.stats.snapshot().active_requests == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "{} requests are still active",
+        h.stats.snapshot().active_requests
+    );
+}
+
+/// Ask for a 64 MiB file, far more than the network buffers hold, and read only its start.
+async fn start_big_download(h: &Harness) -> reqwest::Response {
+    let mut r = h.get("/big/file", None).await;
+    assert_eq!(r.status(), 200);
+    assert!(r.chunk().await.unwrap().is_some());
+    r
+}
+
+#[tokio::test]
+async fn a_download_is_active_until_it_has_been_sent() {
+    let h = start().await;
+    let r = start_big_download(&h).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        h.stats.snapshot().active_requests,
+        1,
+        "recorded: {:?}",
+        h.stats.recent_requests()
+    );
+    assert!(
+        h.stats.recent_requests().is_empty(),
+        "it is listed once it has finished"
+    );
+    r.bytes().await.unwrap();
+    all_finished(&h).await;
+    assert_eq!(h.stats.recent_requests()[0].bytes, BIG as u64);
+}
+
+#[tokio::test]
+async fn a_cut_off_download_is_logged_with_the_bytes_sent() {
+    let h = start().await;
+    drop(start_big_download(&h).await);
+    all_finished(&h).await;
+    let sent = h.stats.recent_requests()[0].bytes;
+    assert!(sent > 0 && sent < BIG as u64, "{sent} of {BIG} bytes");
+
+    // The access log agrees. It is written once a second.
+    let log = h._dir.path().join("logs").join("access.log");
+    for _ in 0..50 {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if let Some(line) = text.lines().find(|l| l.contains("/big/file")) {
+            assert!(line.contains(&format!("\" 200 {sent} \"")), "{line}");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("not in the access log");
+}
+
+/// Steam sends several requests without waiting for the replies.
+#[tokio::test]
+async fn pipelined_requests_are_answered_in_order() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = start().await;
+    let data = content();
+    let mut s = tokio::net::TcpStream::connect(h.proxy).await.unwrap();
+    let mut ask = String::new();
+    for i in 0..20 {
+        let last = if i == 19 { "Connection: close\r\n" } else { "" };
+        ask.push_str(&format!(
+            "GET /range/file HTTP/1.1\r\nHost: cdn.test\r\nRange: bytes={}-{}\r\n{last}\r\n",
+            i * 1000,
+            i * 1000 + 9
+        ));
+    }
+    s.write_all(ask.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let read = s.read_to_end(&mut got);
+    tokio::time::timeout(std::time::Duration::from_secs(20), read)
+        .await
+        .expect("all replies arrive")
+        .unwrap();
+    let mut rest = &got[..];
+    for i in 0..20 {
+        let head = rest.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(rest.starts_with(b"HTTP/1.1 206"), "reply {i}");
+        assert_eq!(&rest[head..head + 10], &data[i * 1000..i * 1000 + 10]);
+        rest = &rest[head + 10..];
+    }
+    assert!(rest.is_empty());
 }

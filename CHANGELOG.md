@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [0.0.18] - 2026-12-25
+
+### Fixed
+- Downloads no longer pile up in memory. When a PC downloaded more slowly than the cache could
+  read, the cache read the rest of the file into memory, so a few slow PCs with big games could
+  use all of it: 8 slow downloads of a 264 MB file took 2 GB, and now take under 50 MB.
+  Several downloads at once are as fast as before. A single one on Windows now reaches about
+  3.5 Gbit/s in tests (it was about 14), still more than a 2.5 Gbit/s network can carry.
+- **Active downloads** on the dashboard counts a download until it has been sent. It dropped
+  to 0 early, because of the problem above.
+- `access.log` and the request list show the bytes that were sent. They showed the full size
+  even if the download was cut off. As in lancache, a request is now listed when it ends.
+- Windows restarts the lancache service if it crashes or stops with an error, as Linux already
+  did. Run the new installer to turn this on.
+
 ## [0.0.17] - 2026-12-24
 
 ### Added

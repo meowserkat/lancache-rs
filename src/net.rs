@@ -1,10 +1,14 @@
 //! Binding listeners, with plain-language help when a port is already taken.
 
 use std::io::ErrorKind;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use anyhow::{Result, anyhow};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// What to tell the user when `port` cannot be bound.
 /// Whether a client address is on a local network: private, loopback, link-local or
@@ -96,6 +100,88 @@ pub async fn bind_tcp(addr: SocketAddr, what: &str) -> Result<TcpListener> {
 
 pub async fn bind_udp(addr: SocketAddr, what: &str) -> Result<UdpSocket> {
     UdpSocket::bind(addr).await.map_err(|e| wrap(e, what, addr))
+}
+
+/// Largest single write to a client.
+///
+/// Windows waits for a big write to be delivered before it takes the next one, which leaves
+/// the network idle in between. Smaller writes into a larger send buffer keep it busier: six
+/// downloads at once reached 34 Gbit/s on one PC, and 22 without the limit on writes. Linux
+/// sizes its send buffers by itself.
+const MAX_WRITE: usize = if cfg!(windows) {
+    128 * 1024
+} else {
+    usize::MAX
+};
+#[cfg(windows)]
+const SEND_BUFFER: usize = 4 * 1024 * 1024;
+
+/// A client's connection, set up to send downloads quickly.
+pub struct ClientStream(TcpStream);
+
+impl ClientStream {
+    pub fn new(stream: TcpStream) -> Self {
+        let _ = stream.set_nodelay(true);
+        #[cfg(windows)]
+        let _ = socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER);
+        Self(stream)
+    }
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = buf.len().min(MAX_WRITE);
+        Pin::new(&mut self.0).poll_write(cx, &buf[..n])
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        // As many whole pieces as fit in one write, or else the start of the first one.
+        // Never nothing: that would look like a closed connection.
+        let empty = bufs.iter().take_while(|b| b.is_empty()).count();
+        let bufs = &bufs[empty..];
+        let mut total = 0usize;
+        let fit = bufs
+            .iter()
+            .take_while(|b| {
+                total = total.saturating_add(b.len());
+                total <= MAX_WRITE
+            })
+            .count();
+        match bufs.first() {
+            Some(first) if fit == 0 => self.poll_write(cx, first),
+            _ => Pin::new(&mut self.0).poll_write_vectored(cx, &bufs[..fit]),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
 }
 
 #[cfg(test)]
