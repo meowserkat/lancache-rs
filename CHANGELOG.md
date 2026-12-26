@@ -237,7 +237,7 @@ Full pass to behave like lancache.net (monolithic + lancache-dns). See
 - Upstream lookups use `upstream_dns` directly and refuse to loop back to the cache.
 - `/lancache-heartbeat` on the cache IP answers 204.
 
- - 2026-12-21
+## [0.0.2] - 2026-12-21
 
 ### Added
 - DNS server (UDP and TCP). Hostnames from the cache-domains lists are answered with the
