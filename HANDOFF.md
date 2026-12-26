@@ -1,6 +1,6 @@
 # lancache-rs handoff
 
-Written 2026-12-26 from the "LANCACHE" project chat. [README.md](README.md) covers install and
+Written 2026-12-26 from the "LANCACHE" project chat, updated after testing on the cache PC. [README.md](README.md) covers install and
 settings, and [CHANGELOG.md](CHANGELOG.md) covers every version. This file covers why things are
 the way they are, and what's left.
 
@@ -14,11 +14,31 @@ does, so Steam, Epic, Battle.net and Windows updates download once per LAN party
 
 - **0.0.17 is released** (2026-12-25), with a Windows installer and Linux download. No open lancache-rs pull requests.
 - CI passes on Windows and Ubuntu: format, lint, tests, `cargo audit`, and a check that the built dashboard matches its source.
-- **Not confirmed on real hardware:**
-  - Steam and Epic downloads. Both failed in the 0.0.7 test. 0.0.8 and 0.0.9 fixed the likely
-    causes, but a working download was never reported back.
-  - The Windows installer, and 0.0.17 as an installed service on either system.
-- The tests use a simulated CDN and DNS server, not real ones.
+- **Confirmed on the Windows cache PC:**
+  - Steam: one PC downloaded Party Animals through the cache, and repeat downloads came from cache
+    (on versions before 0.0.17).
+  - Epic's CDN: a 264 MB file fetched over HTTP with curl was stored, served from cache and matched
+    Epic's copy.
+  - The Windows installer, and 0.0.17 as a service. After a reboot it was ready in about 12 seconds
+    with its settings, admin password and stored files intact.
+  - Admin settings: a bad DNS server was refused. Changing the upstream DNS order and the cache folder
+    applied without a restart, and a running download finished correctly.
+- **Not confirmed:**
+  - A game downloaded with the Epic launcher. If it uses HTTPS, it passes through and isn't cached.
+  - A second PC getting a game from cache. All Steam downloads so far came from one PC.
+  - Changing the cache IP or listening address on the admin page.
+  - 0.0.17 as an installed service on Linux.
+- The automated tests use a simulated CDN and DNS server, not real ones.
+
+## Known problems
+
+- **Active downloads** on the dashboard drops to 0 while files are still being sent: `handle` in
+  `src/proxy.rs` finishes a request once its headers are ready, not its body.
+- `access.log` and the request list have the same cause: they record the full file size even if the
+  download was cut off, and `HIT` or `MISS` doesn't describe the whole file. The dashboard's
+  byte totals were correct in testing, so use those to measure savings.
+- The Windows service has no recovery action, so Windows won't restart it after a crash. The Linux
+  service has `Restart=on-failure`.
 
 ## Architecture decisions
 
@@ -50,13 +70,17 @@ Checking that DNS replies match the question was the one fix requested (0.0.16).
 
 ## Next steps
 
-1. Install 0.0.17 on the cache PC, click **Log in** on http://127.0.0.1:9581/ and set the admin password.
-2. Download a Steam game on one PC, then on a second. The second should show as **from cache**. Repeat with Epic.
+1. Set up the router: hand out only the cache's IP as DNS (it handed out itself when checked), and
+   reserve the cache PC's address, which comes from DHCP.
+2. Install a small Epic game with the launcher on a PC that uses the cache, then again on a second PC.
+   The second should show as **from cache**. Do the same with a Steam game. Don't use the cache PC:
+   it always gets the real addresses, so its downloads skip the cache.
    If it fails, run `lancache diagnose` and check the last 20 lines of `<cache_dir>/logs/access.log`.
-3. Test the admin settings on the installed service, and that it comes back after a reboot.
-4. Before an event, follow [docs/lan-party-checklist.md](docs/lan-party-checklist.md), including pre-filling the cache.
+3. Release 0.0.18 with fixes for the known problems above.
+4. Before an event, finish [docs/lan-party-checklist.md](docs/lan-party-checklist.md). The cache PC's own
+   items pass. Still to do: the router (step 1), pre-filling the games, and a check from a guest PC.
+   Only Party Animals and Banana are stored so far.
 5. Optional hardening: limit the proxy to known download hosts, stream uploads, and add per-client limits.
-6. Small cleanup: the `## [0.0.2]` heading is missing from CHANGELOG.md (only its date is left).
 
 ## Working rules
 
