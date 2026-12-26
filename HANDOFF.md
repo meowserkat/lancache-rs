@@ -12,25 +12,29 @@ does, so Steam, Epic, Battle.net and Windows updates download once per LAN party
 
 ## Current status
 
-- **0.0.17 is released** (2026-12-25), with a Windows installer and Linux download. No open lancache-rs pull requests.
+- **0.0.18 is released** (2026-12-25), with a Windows installer and Linux download, and runs on the cache PC.
 - CI passes on Windows and Ubuntu: format, lint, tests, `cargo audit`, and a check that the built dashboard matches its source.
 - **Confirmed on the Windows cache PC:**
   - Steam: one PC downloaded Party Animals through the cache, and repeat downloads came from cache
     (on versions before 0.0.17).
   - Epic's CDN: a 264 MB file fetched over HTTP with curl was stored, served from cache and matched
     Epic's copy.
-  - The Windows installer, and 0.0.17 as a service. After a reboot it was ready in about 12 seconds
-    with its settings, admin password and stored files intact.
+  - The Windows installer, and the service coming back after a reboot (0.0.17): ready in about
+    12 seconds with its settings, admin password and stored files intact.
+  - Upgrading to 0.0.18 with the installer: about 8 seconds offline, everything kept, and
+    `lancache diagnose` passes. 8 slow downloads took it to 60 MB of memory, and Windows is set to
+    restart it after a crash.
   - Admin settings: a bad DNS server was refused. Changing the upstream DNS order and the cache folder
     applied without a restart, and a running download finished correctly.
 - **Not confirmed:**
   - A game downloaded with the Epic launcher. If it uses HTTPS, it passes through and isn't cached.
   - A second PC getting a game from cache. All Steam downloads so far came from one PC.
   - Changing the cache IP or listening address on the admin page.
-  - 0.0.17 as an installed service on Linux.
+  - Any version as an installed service on Linux. 0.0.18 passes its tests there on CI.
+  - The service restarting after a real crash. Only the setting was checked.
 - The automated tests use a simulated CDN and DNS server, not real ones.
 
-## Fixed in 0.0.18 (not released yet)
+## What 0.0.18 fixed
 
 - Whole files were read into memory for PCs slower than the disk, because of hyper's `pipeline_flush`.
   That also made **Active downloads** drop to 0 early. It is off now. To keep the speed on Windows,
@@ -40,8 +44,8 @@ does, so Steam, Epic, Battle.net and Windows updates download once per LAN party
   smaller writes didn't clearly help. Speed on Linux wasn't measured.
 - `access.log` and the request list record the bytes sent, when the request ends. `HIT` or `MISS` is
   still about the first slice only, as in lancache, so measure savings with the dashboard's totals.
-- The Windows service restarts after a crash. Check it on the cache PC after upgrading with
-  `sc qfailure lancache`: it should list three restarts.
+- Windows restarts the service after a crash: after 5 and 10 seconds, then every minute.
+  `sc.exe qfailure lancache` shows the setting.
 
 ## Architecture decisions
 
@@ -79,16 +83,15 @@ Checking that DNS replies match the question was the one fix requested (0.0.16).
    The second should show as **from cache**. Do the same with a Steam game. Don't use the cache PC:
    it always gets the real addresses, so its downloads skip the cache.
    If it fails, run `lancache diagnose` and check the last 20 lines of `<cache_dir>/logs/access.log`.
-3. Merge 0.0.18, which publishes it, and install it on the cache PC before an event: 0.0.17 can run out of memory
-   with slow PCs.
-4. Before an event, finish [docs/lan-party-checklist.md](docs/lan-party-checklist.md). The cache PC's own
+3. Before an event, finish [docs/lan-party-checklist.md](docs/lan-party-checklist.md). The cache PC's own
    items pass. Still to do: the router (step 1), pre-filling the games, and a check from a guest PC.
    Only Party Animals and Banana are stored so far.
-5. Optional hardening: limit the proxy to known download hosts, stream uploads, and add per-client limits.
+4. Optional hardening: limit the proxy to known download hosts, stream uploads, and add per-client limits.
 
 ## Working rules
 
 - Versions are `0.0.x`. To release, bump `version` in `Cargo.toml` (and `Cargo.lock`), add a
   CHANGELOG section and merge to `main`. `.github/workflows/lancache-rs-release.yml` publishes it.
+- Clippy on Windows misses code that only builds for Linux, so wait for CI before merging.
 - Before a pull request: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 - Changes must not slow down or alter caching, which is the server's main job.
