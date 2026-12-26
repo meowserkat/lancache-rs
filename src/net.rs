@@ -108,11 +108,7 @@ pub async fn bind_udp(addr: SocketAddr, what: &str) -> Result<UdpSocket> {
 /// the network idle in between. Smaller writes into a larger send buffer keep it busier: six
 /// downloads at once reached 34 Gbit/s on one PC, and 22 without the limit on writes. Linux
 /// sizes its send buffers by itself.
-const MAX_WRITE: usize = if cfg!(windows) {
-    128 * 1024
-} else {
-    usize::MAX
-};
+const MAX_WRITE: usize = if cfg!(windows) { 128 * 1024 } else { 1 << 30 };
 #[cfg(windows)]
 const SEND_BUFFER: usize = 4 * 1024 * 1024;
 
