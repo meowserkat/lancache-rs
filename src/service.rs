@@ -264,6 +264,8 @@ mod windows {
     fn protect_folder(dir: &Path) -> Result<()> {
         for args in [
             &["/setowner", "*S-1-5-32-544"][..],
+            // Drops entries set on the folder itself, which removing inheritance would keep.
+            &["/reset"],
             &[
                 "/inheritance:r",
                 "/grant:r",
@@ -394,6 +396,13 @@ mod windows {
                 return;
             }
             let dir = tempfile::tempdir().unwrap();
+            // An entry set on the folder itself must not survive.
+            let status = Command::new("icacls")
+                .arg(dir.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+                .status()
+                .unwrap();
+            assert!(status.success());
             protect_folder(dir.path()).unwrap();
             // SDDL uses the same short names in every language.
             let saved = dir.path().join("acl.txt");
