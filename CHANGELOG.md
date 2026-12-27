@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
-## [Unreleased]
+## [0.0.19] - 2026-12-27
 
 ### Fixed
 - Cleanup no longer deletes a game just because it was first used shortly after a restart.
