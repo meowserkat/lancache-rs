@@ -1,6 +1,6 @@
 [Unit]
 Description=lancache-rs LAN download cache
-Documentation=https://github.com/meowserkat/claude-projects/tree/main/lancache-rs
+Documentation=https://github.com/meowserkat/lancache-rs
 Wants=network-online.target
 After=network-online.target
 

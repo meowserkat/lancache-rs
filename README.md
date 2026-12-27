@@ -32,12 +32,12 @@ with a big disk (an SSD is best).
 
 ### 1. Install it
 
-**Windows:** [download lancache-rs-setup.exe](https://github.com/meowserkat/claude-projects/releases/download/lancache-rs-latest/lancache-rs-setup.exe), run it and click **Next** until it
+**Windows:** [download lancache-rs-setup.exe](https://github.com/meowserkat/lancache-rs/releases/download/lancache-rs-latest/lancache-rs-setup.exe), run it and click **Next** until it
 finishes. It installs lancache as a service that starts with Windows, allows it through the
 firewall, finds this PC's network address and opens the dashboard. Windows may warn that the
 app is from an unknown publisher: click **More info > Run anyway**.
 
-**Ubuntu / Linux:** [download lancache-rs-linux-x64.tar.gz](https://github.com/meowserkat/claude-projects/releases/download/lancache-rs-latest/lancache-rs-linux-x64.tar.gz), then in a terminal:
+**Ubuntu / Linux:** [download lancache-rs-linux-x64.tar.gz](https://github.com/meowserkat/lancache-rs/releases/download/lancache-rs-latest/lancache-rs-linux-x64.tar.gz), then in a terminal:
 ```sh
 tar xzf lancache-rs-linux-x64.tar.gz
 sudo ./lancache-rs-v*-linux-x64/install.sh
@@ -144,7 +144,7 @@ cargo clippy --all-targets -- -D warnings
 ```
 CI builds and tests on Ubuntu and Windows for every change.
 
-To publish a release: bump `version` in `lancache-rs/Cargo.toml`, add a CHANGELOG section for
+To publish a release: bump `version` in `Cargo.toml`, add a CHANGELOG section for
 it and merge to `main`. The [lancache-rs release](../.github/workflows/lancache-rs-release.yml)
 workflow tests and builds it, then publishes `lancache-rs-vX.Y.Z` and updates
 `lancache-rs-latest` with the Windows installer and `.zip`, the Linux `.tar.gz` and

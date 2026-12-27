@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 description = "LAN party download cache for Steam, Epic, Battle.net and Windows Update"
 license = "MIT"
-repository = "https://github.com/meowserkat/claude-projects/tree/main/lancache-rs"
+repository = "https://github.com/meowserkat/lancache-rs"
 readme = "README.md"
 
 [[bin]]

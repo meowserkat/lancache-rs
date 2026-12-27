@@ -1,5 +1,7 @@
 # lancache-rs handoff
 
+> Moved to `meowserkat/lancache-rs`. The project is now the repository root; any `lancache-rs/` paths and `claude-projects` references below are from before the move.
+
 Written 2026-12-26 from the "LANCACHE" project chat, updated after testing on the cache PC. [README.md](README.md) covers install and
 settings, and [CHANGELOG.md](CHANGELOG.md) covers every version. This file covers why things are
 the way they are, and what's left.

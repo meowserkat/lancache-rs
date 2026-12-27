@@ -1,0 +1,192 @@
+# Builds and tests lancache-rs on Windows and Ubuntu and publishes it as a GitHub Release.
+#
+# Runs when lancache-rs changes on main. A release is only created when the version in
+# Cargo.toml has no release yet, so bumping the version is what publishes a new build.
+#   lancache-rs-v<version>   one release per version
+#   lancache-rs-latest       always the newest version, so the README's download links never change
+# Can also be started by hand: Actions tab -> "lancache-rs release" -> Run workflow.
+# On pull requests it builds and tests everything; nothing is published.
+
+name: lancache-rs release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Only the publish job may change anything in the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: lancache-rs-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: Security audit (RustSec)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
+  # The built admin page is kept in git. This checks that it matches its source.
+  dashboard:
+    name: Admin page
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm audit --audit-level=high
+      - run: npm run build
+      - run: git diff --exit-code -- ../src/dashboard.html THIRD-PARTY-LICENSES.txt
+
+  build:
+    name: Build and test (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            exe: lancache.exe
+          # Oldest supported Ubuntu runner, so the binary also runs on Ubuntu 22.04.
+          - os: ubuntu-22.04
+            target: linux-x64
+            exe: lancache
+    runs-on: ${{ matrix.os }}
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Read version
+        id: v
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: lancache-rs-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --release --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+
+      - name: Package
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          name="lancache-rs-v${VERSION}-${{ matrix.target }}"
+          mkdir -p "out/$name"
+          cp "target/release/${{ matrix.exe }}" README.md LICENSE CHANGELOG.md docs/lan-party-checklist.md dashboard/THIRD-PARTY-LICENSES.txt "out/$name/"
+          "target/release/${{ matrix.exe }}" example-config > "out/$name/lancache.example.toml"
+          cd out
+          if [ "${{ matrix.target }}" = "windows-x64" ]; then
+            7z a -tzip lancache-rs-windows-x64.zip "$name" > /dev/null
+          else
+            cp ../dist/lancache.service ../dist/linux/install.sh ../dist/linux/uninstall.sh "$name/"
+            chmod +x "$name/install.sh" "$name/uninstall.sh" "$name/lancache"
+            tar czf lancache-rs-linux-x64.tar.gz "$name"
+          fi
+          rm -rf "$name"
+
+      - name: Build the Windows installer
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=$env:VERSION" dist\windows\lancache.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lancache-rs-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish release
+    needs: [audit, dashboard, build]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: lancache-rs-*
+          merge-multiple: true
+
+      - name: Publish
+        run: |
+          tag="lancache-rs-v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already published; bump the version to publish a new build."
+            exit 0
+          fi
+          (cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          {
+            echo "**Windows:** download **lancache-rs-setup.exe** below and run it. Updating keeps your settings."
+            echo
+            echo "**Linux (Ubuntu 22.04+):** unpack lancache-rs-linux-x64.tar.gz and run \`sudo ./lancache-rs-*/install.sh\`."
+            echo
+            awk -v v="$VERSION" '
+              $0 ~ "^## \\[" v "\\]" { on = 1; next }
+              on && /^## \[/ { exit }
+              on { print }
+            ' CHANGELOG.md
+          } > notes.md
+          gh release create "$tag" out/* --target "$GITHUB_SHA" \
+            --title "lancache-rs $VERSION" --notes-file notes.md --latest=false
+          # Replaced as a whole, so its files and notes always belong to the same version.
+          if gh release view lancache-rs-latest > /dev/null 2>&1; then
+            gh release delete lancache-rs-latest --cleanup-tag --yes
+          fi
+          gh release create lancache-rs-latest out/* --target "$GITHUB_SHA" \
+            --title "lancache-rs: newest version ($VERSION)" --notes-file notes.md --latest=false
