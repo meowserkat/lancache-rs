@@ -64,7 +64,7 @@ roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
 ### Changed
 - lancache-rs now lives in the `lancache-rs/` folder of
-  [claude-projects](https://github.com/meowserkat/claude-projects). Releases are named
+  [claude-projects](https://github.com/meowserkat/lancache-rs). Releases are named
   `lancache-rs-vX.Y.Z`, and `lancache-rs-latest` always holds the newest
   `lancache-rs-setup.exe`. No change to the program itself.
 
