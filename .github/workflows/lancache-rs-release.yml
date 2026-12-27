@@ -166,11 +166,22 @@ jobs:
       - name: Publish
         run: |
           tag="lancache-rs-v$VERSION"
+          latest=$(gh release view lancache-rs-latest --json name -q .name 2>/dev/null | sed -n 's/.*(\(.*\))$/\1/p')
+          published=false
+          target="$GITHUB_SHA"
           if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already published; bump the version to publish a new build."
-            exit 0
+            if [ -n "$latest" ] && [ "$(printf '%s\n' "$VERSION" "$latest" | sort -V | tail -n1)" = "$latest" ]; then
+              echo "$tag is already published; bump the version to publish a new build."
+              exit 0
+            fi
+            echo "lancache-rs-latest is missing or old; rebuilding it from $tag."
+            published=true
+            target=$(gh release view "$tag" --json targetCommitish -q .targetCommitish)
+            rm -rf out
+            gh release download "$tag" -D out
+          else
+            (cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           fi
-          (cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           {
             echo "**Windows:** download **lancache-rs-setup.exe** below and run it. Updating keeps your settings."
             echo
@@ -182,11 +193,13 @@ jobs:
               on { print }
             ' CHANGELOG.md
           } > notes.md
-          gh release create "$tag" out/* --target "$GITHUB_SHA" \
-            --title "lancache-rs $VERSION" --notes-file notes.md --latest=false
+          if ! $published; then
+            gh release create "$tag" out/* --target "$target" \
+              --title "lancache-rs $VERSION" --notes-file notes.md --latest=false
+          fi
           # Replaced as a whole, so its files and notes always belong to the same version.
           if gh release view lancache-rs-latest > /dev/null 2>&1; then
             gh release delete lancache-rs-latest --cleanup-tag --yes
           fi
-          gh release create lancache-rs-latest out/* --target "$GITHUB_SHA" \
+          gh release create lancache-rs-latest out/* --target "$target" \
             --title "lancache-rs: newest version ($VERSION)" --notes-file notes.md --latest=false

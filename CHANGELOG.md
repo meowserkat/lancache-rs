@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 Versions follow `0.0.x` while the project is pre-release: every step on the
 roadmap bumps the patch number and gets a `v0.0.x` git tag.
 
+## [Unreleased]
+
+### Fixed
+- Cleanup no longer deletes a game just because it was first used shortly after a restart.
+- If a download can't be saved (cache drive unplugged, full or read-only), PCs still get it.
+- Windows: other users of the cache PC can no longer add files to the lancache data folder.
+  Changing `lancache.toml` needs an Administrator.
+- A request is logged as `HIT` only if the first piece it asks for is already stored.
+- If publishing stops halfway, running it again restores the "latest" download.
+
 ## [0.0.18] - 2026-12-25
 
 ### Fixed

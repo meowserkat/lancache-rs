@@ -882,8 +882,13 @@ impl Proxy {
                         b - a
                     );
                 }
-                self.cache.write_slice(&job.key, 0, &body).await?;
-                self.cache.write_meta(&job.key, &meta).await?;
+                let stored = async {
+                    self.cache.write_slice(&job.key, 0, &body).await?;
+                    self.cache.write_meta(&job.key, &meta).await
+                };
+                if let Err(e) = stored.await {
+                    not_stored(&job.url, &e);
+                }
                 info!(service = %job.service, url = %job.url, size = total, "caching new download");
                 Ok(FirstFetch::Meta(meta, Some(body)))
             }
@@ -965,7 +970,13 @@ impl Proxy {
         range: ReqRange,
         head_only: bool,
     ) -> Response<Body> {
-        let status = if first.is_some() { "MISS" } else { "HIT" };
+        // HIT or MISS is about the first slice asked for, as in lancache.
+        let asked = resolve_range(range, meta.total_len).map(|(start, _)| start / meta.slice_size);
+        let status = match asked {
+            _ if first.is_some() => "MISS",
+            Some(idx) if !head_only && !self.cache.has_slice(&job.key, idx).await => "MISS",
+            _ => "HIT",
+        };
         let (builder, start, end) = match Self::response_head(&meta, range, status) {
             Ok(v) => v,
             Err(r) => return r,
@@ -1038,6 +1049,8 @@ impl Proxy {
             let mut buf = BytesMut::new();
             let (mut idx, mut pos) = (0u64, 0u64);
             let mut client_gone = false;
+            // Cleared when the disk fails: the client still gets the rest of the file.
+            let mut store = true;
             let result: io::Result<()> = async {
                 while let Some(chunk) = upstream.next().await {
                     let chunk = chunk.map_err(io::Error::other)?;
@@ -1050,7 +1063,10 @@ impl Proxy {
                     buf.extend_from_slice(&chunk);
                     while buf.len() as u64 >= s {
                         let slice = buf.split_to(s as usize);
-                        cache.write_slice(&job.key, idx, &slice).await?;
+                        if store && let Err(e) = cache.write_slice(&job.key, idx, &slice).await {
+                            not_stored(&job.url, &e);
+                            store = false;
+                        }
                         idx += 1;
                     }
                     let from = start.max(chunk_start);
@@ -1064,10 +1080,16 @@ impl Proxy {
                 if pos != meta.total_len {
                     return Err(io::Error::other("download ended early"));
                 }
-                if !buf.is_empty() {
-                    cache.write_slice(&job.key, idx, &buf).await?;
+                let stored = async {
+                    if !buf.is_empty() {
+                        cache.write_slice(&job.key, idx, &buf).await?;
+                    }
+                    cache.write_meta(&job.key, &meta).await
+                };
+                if store && let Err(e) = stored.await {
+                    not_stored(&job.url, &e);
                 }
-                cache.write_meta(&job.key, &meta).await
+                Ok(())
             }
             .await;
             if let Err(e) = result {
@@ -1080,6 +1102,12 @@ impl Proxy {
             .body(BodyExt::boxed_unsync(StreamBody::new(body)))
             .unwrap()
     }
+}
+
+/// A download that can't be saved is still served, as nginx does.
+// shortcut: one line per failed write; rate-limit it if a dead disk floods the log.
+fn not_stored(url: &str, e: &io::Error) {
+    warn!(%url, "could not store in the cache: {e}");
 }
 
 /// lancache's `proxy_cache_lock_age 2m`: if another request has been fetching for this long,
@@ -1199,7 +1227,9 @@ impl SliceFetcher {
                 data.len()
             );
         }
-        self.cache.write_slice(&self.job.key, idx, &data).await?;
+        if let Err(e) = self.cache.write_slice(&self.job.key, idx, &data).await {
+            not_stored(&self.job.url, &e);
+        }
         self.stats.miss(svc, len);
         Ok(data)
     }

@@ -258,6 +258,34 @@ mod windows {
         service.set_failure_actions_on_non_crash_failures(true)
     }
 
+    /// New folders in ProgramData let every user add files. The service runs as LocalSystem and
+    /// reads its settings and admin password here, so only let users read. Well-known SIDs,
+    /// because group names are translated: SYSTEM, Administrators, Users.
+    fn protect_folder(dir: &Path) -> Result<()> {
+        for args in [
+            &["/setowner", "*S-1-5-32-544"][..],
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "*S-1-5-32-545:(OI)(CI)RX",
+            ],
+        ] {
+            let status = Command::new("icacls")
+                .arg(dir)
+                .args(args)
+                .arg("/q")
+                .status()?;
+            anyhow::ensure!(
+                status.success(),
+                "icacls could not protect {}",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
     pub fn install(config: &Path) -> Result<()> {
         let exe = std::env::current_exe()?;
         let config = config
@@ -277,7 +305,7 @@ mod windows {
             executable_path: exe.clone(),
             launch_arguments: vec![
                 "--config".into(),
-                config.into_os_string(),
+                config.clone().into_os_string(),
                 "service".into(),
                 "run".into(),
             ],
@@ -303,6 +331,13 @@ mod windows {
             "Caches Steam, Epic, Battle.net and Windows Update downloads for the LAN.",
         )?;
         restart_on_failure(&service).context("setting the service to restart after a crash")?;
+        // Only our own folder: a config kept elsewhere may share its folder with other things.
+        let ours = crate::config::default_config_path();
+        if let Some(dir) = ours.parent()
+            && dir.canonicalize().ok().as_deref() == config.parent()
+        {
+            protect_folder(dir)?;
+        }
         let program = format!("program={}", exe.display());
         firewall(&["delete", "rule", "name=lancache"]);
         firewall(&[
@@ -349,6 +384,34 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Needs an Administrator, as on CI.
+        #[test]
+        fn users_cannot_add_files_to_the_data_folder() {
+            let access = ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE;
+            if ServiceManager::local_computer(None::<&str>, access).is_err() {
+                eprintln!("skipped: not an Administrator");
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            protect_folder(dir.path()).unwrap();
+            // SDDL uses the same short names in every language.
+            let saved = dir.path().join("acl.txt");
+            let status = Command::new("icacls")
+                .arg(dir.path())
+                .arg("/save")
+                .arg(&saved)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let bytes = std::fs::read(&saved).unwrap();
+            let (pairs, _) = bytes.as_chunks::<2>();
+            let utf16: Vec<u16> = pairs.iter().map(|b| u16::from_le_bytes(*b)).collect();
+            let sddl = String::from_utf16_lossy(&utf16);
+            // Three entries, none inherited; Users may only read and run (0x1200a9).
+            assert_eq!(sddl.matches("(A;").count(), 3, "{sddl}");
+            assert!(sddl.contains("(A;OICI;0x1200a9;;;BU)"), "{sddl}");
+        }
 
         /// Uses a service of its own that is never started. Needs an Administrator, as on CI.
         #[test]
