@@ -9,8 +9,7 @@ the way they are, and what's left.
 **Goal:** one Rust program for Windows and Ubuntu that does what [lancache.net](https://lancache.net/)
 does, so Steam, Epic, Battle.net and Windows updates download once per LAN party.
 **Use:** events of up to a week, behind a firewall, with many untrusted guest PCs using it for all their DNS.
-**Repo:** `meowserkat/claude-projects` (private), folder `lancache-rs/`. The older
-`meowserkat/lancache-rs` repo is retired: its code and history moved here at 0.0.14.
+**Repo:** `meowserkat/lancache-rs` (public).
 
 ## Current status
 
