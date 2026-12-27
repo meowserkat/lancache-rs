@@ -138,7 +138,7 @@ struct Harness {
     proxy: SocketAddr,
     stats: Arc<Stats>,
     client: reqwest::Client,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn start() -> Harness {
@@ -179,7 +179,7 @@ async fn start() -> Harness {
         proxy: addr,
         stats,
         client,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -247,6 +247,39 @@ async fn second_download_comes_from_cache() {
         (s.cache_bytes, s.internet_bytes),
         (SIZE as u64, SIZE as u64)
     );
+}
+
+#[tokio::test]
+async fn a_download_that_cannot_be_stored_is_still_served() {
+    let h = start().await;
+    // A file where the folder should be, so nothing can be written.
+    std::fs::write(h.dir.path().join("objects"), b"").unwrap();
+    let data = content();
+    for path in ["/range/file", "/norange/file"] {
+        for _ in 0..2 {
+            let r = h.get(path, None).await;
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(status_of(&r), "MISS", "{path}");
+            assert_eq!(r.bytes().await.unwrap().as_ref(), &data[..], "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn hit_or_miss_is_about_the_first_slice_asked_for() {
+    let h = start().await;
+    let first = Some("bytes=0-99");
+    let later = Some("bytes=2097152-2097251");
+    for (range, want) in [
+        (first, "MISS"),
+        (later, "MISS"),
+        (later, "HIT"),
+        (first, "HIT"),
+    ] {
+        let r = h.get("/range/file", range).await;
+        assert_eq!(status_of(&r), want, "{range:?}");
+        r.bytes().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -566,7 +599,7 @@ async fn a_cut_off_download_is_logged_with_the_bytes_sent() {
     assert!(sent > 0 && sent < BIG as u64, "{sent} of {BIG} bytes");
 
     // The access log agrees. It is written once a second.
-    let log = h._dir.path().join("logs").join("access.log");
+    let log = h.dir.path().join("logs").join("access.log");
     for _ in 0..50 {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         if let Some(line) = text.lines().find(|l| l.contains("/big/file")) {

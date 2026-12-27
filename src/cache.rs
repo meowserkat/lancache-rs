@@ -54,7 +54,8 @@ const TOUCH_EVERY: Duration = Duration::from_secs(600);
 
 struct MetaEntry {
     meta: Meta,
-    touched: std::time::Instant,
+    /// `None` until this run has used the object, so its first use is written to disk.
+    touched: Option<std::time::Instant>,
 }
 
 pub struct Cache {
@@ -91,7 +92,7 @@ impl Cache {
         self.stored.load(Ordering::Relaxed)
     }
 
-    fn remember(&self, key: &str, meta: &Meta) {
+    fn remember(&self, key: &str, meta: &Meta, touched: Option<std::time::Instant>) {
         let mut m = self.metas.lock().unwrap();
         if m.len() >= META_MEMORY {
             m.clear();
@@ -100,7 +101,7 @@ impl Cache {
             key.to_string(),
             MetaEntry {
                 meta: meta.clone(),
-                touched: std::time::Instant::now(),
+                touched,
             },
         );
     }
@@ -141,8 +142,11 @@ impl Cache {
         }
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("tmp{}-{n}", std::process::id()));
-        tokio::fs::write(&tmp, data).await?;
-        if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let written = async {
+            tokio::fs::write(&tmp, data).await?;
+            tokio::fs::rename(&tmp, path).await
+        };
+        if let Err(e) = written.await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e);
         }
@@ -158,7 +162,7 @@ impl Cache {
         if meta.slice_size != self.slice_size {
             return None;
         }
-        self.remember(key, &meta);
+        self.remember(key, &meta, None);
         Some(meta)
     }
 
@@ -166,7 +170,7 @@ impl Cache {
         let data = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
         self.write_atomic(&self.meta_path(key), &data).await?;
         self.stored.fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.remember(key, meta);
+        self.remember(key, meta, Some(std::time::Instant::now()));
         Ok(())
     }
 
@@ -198,10 +202,10 @@ impl Cache {
         {
             let mut m = self.metas.lock().unwrap();
             if let Some(e) = m.get_mut(key) {
-                if e.touched.elapsed() < TOUCH_EVERY {
+                if e.touched.is_some_and(|t| t.elapsed() < TOUCH_EVERY) {
                     return;
                 }
-                e.touched = std::time::Instant::now();
+                e.touched = Some(std::time::Instant::now());
             }
         }
         let path = self.meta_path(key);
@@ -421,10 +425,11 @@ mod tests {
             c.write_slice(k, 0, &[0u8; 1000]).await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Use the oldest one again so it is kept. A fresh Cache (as after a restart) has no
-        // in-memory touch time, so this writes to disk.
+        // Use the oldest one again so it is kept. A fresh Cache (as after a restart) loads the
+        // metadata first, as the proxy does, and must still write the use to disk.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let c = Cache::new(dir.path(), 1000);
+        c.read_meta(&keys[0]).await.unwrap();
         c.touch(&keys[0]).await;
         let before = c.size().await;
         let per_object = before / 3;
